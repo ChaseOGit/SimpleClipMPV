@@ -10,14 +10,14 @@ A lightweight Lua script for `mpv` to quickly export GIFs (without audio) and We
 
 ## Controls
 Press **`Shift+W`** to toggle the menu:
-- **`1` / `2`** — Set start / end time (`Shift+1` / `Shift+2` to jump to markers)
-- **`p`** — Preview loop
-- **`v`** — Toggle subtitles on/off
-- **`g`** — Export GIF (no audio)
-- **`w`** — Export WebM (with audio)
-- **`o`** — Open `clips/` folder
-- **`x`** — Cancel active encode
-- **`ESC`** — Close menu
+- **`1` / `2`**  Set start / end time (`Shift+1` / `Shift+2` to jump to markers)
+- **`p`**  Preview loop
+- **`v`**  Toggle subtitles on/off
+- **`g`**  Export GIF (no audio)
+- **`w`**  Export WebM (with audio)
+- **`o`**  Open `clips/` folder
+- **`x`**  Cancel active encode
+- **`ESC`**  Close menu
 
 ## Credits & License
 Adapted from [**mpv-webm**](https://github.com/ekisu/mpv-webm) by **ekisu** (MIT License).
