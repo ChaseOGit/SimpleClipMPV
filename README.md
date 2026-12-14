@@ -1,6 +1,6 @@
 # simple-clip-mpv
 
-A lightweight, cross-platform (Windows & Linux) Lua script for `mpv` to quickly export GIFs (without audio) and WebMs (with audio) with burned-in subtitles, organized into a `clips/` folder and automatically copied to clipboard .
+A lightweight Lua script for `mpv` to quickly export GIFs (without audio) and WebMs (with audio) with burned-in subtitles, organized into a `clips/` folder and automatically copied to clipboard .
 
 ## Installation
 1. Copy `quick-clip.lua` into your `mpv` scripts folder:
