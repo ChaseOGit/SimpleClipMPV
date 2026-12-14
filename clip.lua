@@ -4,6 +4,7 @@ local utils = require("mp.utils")
 local msg = require("mp.msg")
 
 local is_windows = package.config:sub(1, 1) == "\\"
+local mpv_bin = is_windows and "mpv.exe" or "mpv"
 
 -- Easy settings you can tweak anytime
 local options = {
@@ -21,6 +22,9 @@ local state = {
     start_time = nil,
     end_time = nil,
     previewing = false,
+    encode_handle = nil,
+    encode_out_path = nil,
+    encode_cancelled = false,
 }
 
 local function notify(text, duration)
@@ -40,6 +44,15 @@ local function fmt_time(sec, for_filename)
         return string.format("%02d.%02d", m, s)
     end
     return string.format("%02d:%02d.%02d", m, s, math.floor((sec % 1) * 100))
+end
+
+local function fmt_size(filepath)
+    local info = utils.file_info(filepath)
+    if not info or not info.size then return "" end
+    if info.size >= 1024 * 1024 then
+        return string.format(" (%.1f MB)", info.size / (1024 * 1024))
+    end
+    return string.format(" (%d KB)", math.floor(info.size / 1024))
 end
 
 local function is_abs_path(p)
@@ -160,12 +173,25 @@ local function draw()
     ass:append(string.format("{\\fs%.1f}", options.font_size * scale))
 
     local subs_status = mp.get_property_bool("sub-visibility", true) and "ON" or "OFF"
-    ass:append("{\\b1}Quick Clipper{\\b0}  (Subs: " .. subs_status .. ")\\N\\N")
-    ass:append("{\\b1}1:{\\b0} Set start  (" .. fmt_time(state.start_time) .. ")\\N")
-    ass:append("{\\b1}2:{\\b0} Set end    (" .. fmt_time(state.end_time) .. ")\\N")
+    ass:append("{\\b1}Quick Clipper{\\b0}  (Subs: " .. subs_status .. " — v to toggle)\\N\\N")
+
+    if state.encode_handle then
+        ass:append("{\\b1}Encoding in progress...{\\b0}  (press {\\b1}x{\\b0} to cancel)\\N\\N")
+    end
+
+    ass:append("{\\b1}1:{\\b0} Set start  (" .. fmt_time(state.start_time) .. ")   [! jump]\\N")
+    ass:append("{\\b1}2:{\\b0} Set end    (" .. fmt_time(state.end_time) .. ")   [@ jump]\\N")
+
+    if state.start_time and state.end_time and state.end_time > state.start_time then
+        ass:append(string.format("   Duration: %.1fs\\N", state.end_time - state.start_time))
+    elseif state.start_time and not state.end_time then
+        ass:append("   (end defaults to current position)\\N")
+    end
+
     ass:append("{\\b1}p:{\\b0} " .. (state.previewing and "Stop preview" or "Preview loop") .. "\\N\\N")
     ass:append("{\\b1}g:{\\b0} Export GIF  (no audio)\\N")
-    ass:append("{\\b1}w:{\\b0} Export WebM (with audio)\\N\\N")
+    ass:append("{\\b1}w:{\\b0} Export WebM (with audio)\\N")
+    ass:append("{\\b1}o:{\\b0} Open clips folder\\N\\N")
     ass:append("{\\b1}ESC:{\\b0} Close")
 
     mp.set_osd_ass(w, h, ass.text)
@@ -174,11 +200,28 @@ end
 local hide_menu
 
 local function export_clip(format)
-    if not state.start_time or not state.end_time then
-        notify("Set both start (1) and end (2) times first!")
+    if state.encode_handle then
+        notify("Already encoding! Press Shift+W then x to cancel.")
         return
     end
-    if state.end_time <= state.start_time then
+
+    local start_t = state.start_time
+    local end_t = state.end_time
+
+    -- Convenience: if only start is set, use current playback position as end
+    if start_t and not end_t then
+        local now = mp.get_property_number("time-pos")
+        if now and now > start_t then
+            end_t = now
+            state.end_time = end_t
+        end
+    end
+
+    if not start_t or not end_t then
+        notify("Set start (1) and end (2) times first!")
+        return
+    end
+    if end_t <= start_t then
         notify("End time must be after start time!")
         return
     end
@@ -194,7 +237,7 @@ local function export_clip(format)
     local base_name = (mp.get_property("filename/no-ext") or "clip"):gsub('[<>:"/\\|?*]', "")
     local ext = (format == "gif") and "gif" or "webm"
     local filename = string.format("%s [%s-%s].%s",
-        base_name, fmt_time(state.start_time, true), fmt_time(state.end_time, true), ext)
+        base_name, fmt_time(start_t, true), fmt_time(end_t, true), ext)
     local out_path = utils.join_path(clips_dir, filename)
     if is_windows then
         out_path = out_path:gsub("/", "\\")
@@ -202,10 +245,10 @@ local function export_clip(format)
 
     local tracks = get_selected_tracks()
     local cmd = {
-        "mpv", path,
+        mpv_bin, path,
         "--no-config",
-        "--start=" .. string.format("%.3f", state.start_time),
-        "--end=" .. string.format("%.3f", state.end_time),
+        "--start=" .. string.format("%.3f", start_t),
+        "--end=" .. string.format("%.3f", end_t),
         "--loop-file=no",
         "--no-pause",
     }
@@ -227,7 +270,7 @@ local function export_clip(format)
         table.insert(cmd, "--ovc=gif")
 
         local vf = {
-            string.format("trim=start=%.3f:end=%.3f", state.start_time, state.end_time),
+            string.format("trim=start=%.3f:end=%.3f", start_t, end_t),
             "fps=" .. tostring(options.gif_fps),
         }
         local vid_h = mp.get_property_number("height") or 0
@@ -256,40 +299,78 @@ local function export_clip(format)
 
     table.insert(cmd, "--o=" .. out_path)
 
-    notify("Encoding " .. ext:upper() .. "...", 60)
+    state.encode_cancelled = false
+    state.encode_out_path = out_path
+
+    notify(string.format("Encoding %.1fs %s...", end_t - start_t, ext:upper()), 60)
     msg.info("Running: " .. table.concat(cmd, " "))
 
-    mp.command_native_async({
+    state.encode_handle = mp.command_native_async({
         name = "subprocess",
         args = cmd,
         playback_only = false,
         capture_stdout = true,
         capture_stderr = true,
     }, function(success, res)
-        if success and res.status == 0 then
-            copy_file_to_clipboard(out_path, function(copied)
+        state.encode_handle = nil
+        local finished_path = state.encode_out_path
+        state.encode_out_path = nil
+
+        if state.encode_cancelled then
+            state.encode_cancelled = false
+            if finished_path then os.remove(finished_path) end
+            notify("Encode cancelled.", 3)
+            draw()
+            return
+        end
+
+        if success and res and res.status == 0 then
+            local size_str = fmt_size(finished_path)
+            copy_file_to_clipboard(finished_path, function(copied)
                 local sep = is_windows and "\\" or "/"
                 if copied then
-                    notify("Saved & copied to clipboard!\n" .. options.clips_folder .. sep .. filename, 5)
+                    notify("Saved & copied to clipboard!" .. size_str .. "\n" .. options.clips_folder .. sep .. filename, 5)
                 else
-                    notify("Saved (clipboard copy failed):\n" .. options.clips_folder .. sep .. filename, 5)
+                    notify("Saved" .. size_str .. " (clipboard copy failed):\n" .. options.clips_folder .. sep .. filename, 5)
                 end
             end)
         else
             msg.error("Encode failed:", res and res.stderr or "")
-            notify("Encode failed! Check mpv console (~) for details.", 5)
+            notify("Encode failed! Check mpv console (`) for details.", 5)
         end
+        draw()
     end)
+end
+
+local function open_clips_folder()
+    local path = mp.get_property("path")
+    if not path then return end
+    local clips_dir = get_clips_dir(path)
+    ensure_dir(clips_dir)
+    if is_windows then
+        mp.commandv("run", "explorer.exe", clips_dir)
+    else
+        mp.commandv("run", "xdg-open", clips_dir)
+    end
 end
 
 local menu_keys = {
     ["1"] = function()
         state.start_time = mp.get_property_number("time-pos")
+        if state.end_time and state.start_time and state.end_time <= state.start_time then
+            state.end_time = nil
+        end
         draw()
     end,
     ["2"] = function()
         state.end_time = mp.get_property_number("time-pos")
         draw()
+    end,
+    ["!"] = function()
+        if state.start_time then mp.set_property_number("time-pos", state.start_time) end
+    end,
+    ["@"] = function()
+        if state.end_time then mp.set_property_number("time-pos", state.end_time) end
     end,
     ["p"] = function()
         if state.previewing then
@@ -307,6 +388,13 @@ local menu_keys = {
     end,
     ["g"] = function() export_clip("gif") end,
     ["w"] = function() export_clip("webm") end,
+    ["o"] = function() open_clips_folder() end,
+    ["x"] = function()
+        if state.encode_handle then
+            state.encode_cancelled = true
+            mp.abort_async_command(state.encode_handle)
+        end
+    end,
     ["ESC"] = function() hide_menu() end,
 }
 
@@ -334,6 +422,9 @@ local function toggle_menu()
 end
 
 mp.add_key_binding(options.keybind, "quick-clip-toggle", toggle_menu)
+mp.observe_property("sub-visibility", "bool", draw)
+mp.observe_property("osd-width", "number", draw)
+mp.observe_property("osd-height", "number", draw)
 mp.register_event("file-loaded", function()
     state.start_time = nil
     state.end_time = nil
