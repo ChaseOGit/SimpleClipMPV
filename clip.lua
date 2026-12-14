@@ -6,12 +6,12 @@ local msg = require("mp.msg")
 local is_windows = package.config:sub(1, 1) == "\\"
 local mpv_bin = is_windows and "mpv.exe" or "mpv"
 
--- Easy settings you can tweak anytime
+-- settings
 local options = {
     keybind = "W",          -- Shift+W to open/close menu
     clips_folder = "clips", -- Subfolder created next to the video
     gif_fps = 15,           -- GIF framerate
-    gif_max_height = 480,   -- Max GIF height (keeps 480p DVDs native, shrinks 1080p)
+    gif_max_height = 480,   -- Max GIF height
     webm_crf = 30,          -- WebM quality (lower = higher quality / bigger file)
     webm_audio_kbps = 96,   -- WebM audio bitrate
     font_size = 26,
