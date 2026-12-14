@@ -20,6 +20,6 @@ Press **`Shift+W`** to toggle the menu:
 - **`ESC`** — Close menu
 
 ## Credits & License
-Inspired by and adapted from [**mpv-webm**](https://github.com/ekisu/mpv-webm) by **ekisu** (MIT License).
+Adapted from [**mpv-webm**](https://github.com/ekisu/mpv-webm) by **ekisu** (MIT License).
 
 Licensed under the [MIT License](LICENSE).
