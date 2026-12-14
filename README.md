@@ -4,8 +4,8 @@ A lightweight Lua script for `mpv` to quickly export GIFs (without audio) and We
 
 ## Installation
 1. Copy `clip.lua` into your `mpv` scripts folder:
-   - **Linux:** `~/.config/mpv/scripts/`
-   - **Windows:** `%APPDATA%\mpv\scripts\`
+   - Linux: `~/.config/mpv/scripts/`
+   - Windows: `%APPDATA%\mpv\scripts\`
 2. *(Linux only)* Ensure `wl-clipboard` (Wayland) or `xclip` (X11) is installed for clipboard copying.
 
 ## Controls
