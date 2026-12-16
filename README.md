@@ -1,6 +1,6 @@
 # simple-clip-mpv
 
-A lightweight Lua script for `mpv` to quickly export GIFs and WebMs with burned-in subtitles, organized into a `clips/` folder and automatically copied to clipboard .
+A lightweight Lua script for `mpv` to quickly export GIFs, WebMs and MP4s with burned-in subtitles, organized into a `clips/` folder and automatically copied to clipboard .
 
 ## Installation
 1. Copy `clip.lua` into your `mpv` scripts folder:
