@@ -6,14 +6,17 @@ local msg = require("mp.msg")
 local is_windows = package.config:sub(1, 1) == "\\"
 local mpv_bin = is_windows and "mpv.exe" or "mpv"
 
--- settings
+-- Easy settings you can tweak anytime
 local options = {
     keybind = "W",          -- Shift+W to open/close menu
     clips_folder = "clips", -- Subfolder created next to the video
     gif_fps = 15,           -- GIF framerate
-    gif_max_height = 480,   -- Max GIF height
+    gif_max_height = 480,   -- Max GIF height (keeps 480p DVDs native, shrinks 1080p)
     webm_crf = 30,          -- WebM quality (lower = higher quality / bigger file)
     webm_audio_kbps = 96,   -- WebM audio bitrate
+    mp4_crf = 16,           -- MP4 quality (16 = visually lossless; 0 = mathematically lossless)
+    mp4_preset = "medium",  -- libx264 preset (fast, medium, slow)
+    mp4_audio_kbps = 192,   -- MP4 audio bitrate
     font_size = 26,
 }
 
@@ -190,7 +193,8 @@ local function draw()
 
     ass:append("{\\b1}p:{\\b0} " .. (state.previewing and "Stop preview" or "Preview loop") .. "\\N\\N")
     ass:append("{\\b1}g:{\\b0} Export GIF  (no audio)\\N")
-    ass:append("{\\b1}w:{\\b0} Export WebM (with audio)\\N")
+    ass:append("{\\b1}w:{\\b0} Export WebM (small, with audio)\\N")
+    ass:append("{\\b1}m:{\\b0} Export MP4  (source quality, with audio)\\N")
     ass:append("{\\b1}o:{\\b0} Open clips folder\\N\\N")
     ass:append("{\\b1}ESC:{\\b0} Close")
 
@@ -235,7 +239,7 @@ local function export_clip(format)
     ensure_dir(clips_dir)
 
     local base_name = (mp.get_property("filename/no-ext") or "clip"):gsub('[<>:"/\\|?*]', "")
-    local ext = (format == "gif") and "gif" or "webm"
+    local ext = format
     local filename = string.format("%s [%s-%s].%s",
         base_name, fmt_time(start_t, true), fmt_time(end_t, true), ext)
     local out_path = utils.join_path(clips_dir, filename)
@@ -282,7 +286,22 @@ local function export_clip(format)
             table.insert(cmd, "--vf-add=sub")
         end
         table.insert(cmd, "--vf-add=lavfi=[[in]split[a][b];[a]palettegen[p];[b][p]paletteuse=diff_mode=rectangle:dither=bayer:bayer_scale=2[out]]")
-    else
+    elseif format == "mp4" then
+        if tracks.aid then
+            table.insert(cmd, "--aid=" .. tostring(tracks.aid))
+            table.insert(cmd, "--oac=aac")
+            table.insert(cmd, "--oacopts=b=" .. tostring(options.mp4_audio_kbps) .. "k")
+        else
+            table.insert(cmd, "--aid=no")
+        end
+        table.insert(cmd, "--ovc=libx264")
+        table.insert(cmd, string.format(
+            "--ovcopts=crf=%d,preset=%s",
+            options.mp4_crf, options.mp4_preset
+        ))
+        table.insert(cmd, "--vf-add=format=yuv420p")
+        table.insert(cmd, "--ofopts=movflags=+faststart")
+    else -- webm
         if tracks.aid then
             table.insert(cmd, "--aid=" .. tostring(tracks.aid))
             table.insert(cmd, "--oac=libopus")
@@ -388,6 +407,7 @@ local menu_keys = {
     end,
     ["g"] = function() export_clip("gif") end,
     ["w"] = function() export_clip("webm") end,
+    ["m"] = function() export_clip("mp4") end,
     ["o"] = function() open_clips_folder() end,
     ["x"] = function()
         if state.encode_handle then
