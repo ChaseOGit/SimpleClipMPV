@@ -13,8 +13,9 @@ Press **`Shift+W`** to toggle the menu:
 - **`1` / `2`**  Set start / end time (`Shift+1` / `Shift+2` to jump to markers)
 - **`p`**  Preview loop
 - **`v`**  Toggle subtitles on/off
-- **`g`**  Export GIF (no audio)
-- **`w`**  Export WebM (with audio)
+- **`g`**  Export GIF
+- **`w`**  Export WebM 
+- **`m`**  Export MP4 
 - **`o`**  Open `clips/` folder
 - **`x`**  Cancel active encode
 - **`ESC`**  Close menu
