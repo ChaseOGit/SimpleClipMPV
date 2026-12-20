@@ -244,28 +244,52 @@ local function is_abs_path(p)
     return p:match("^/") ~= nil
 end
 
+local function normalize_path(p)
+    if not p or p == "" then return p end
+    local ok, res = pcall(mp.command_native, { "normalize-path", p })
+    if ok and type(res) == "string" and res ~= "" then
+        p = res
+    end
+    if is_windows then
+        p = p:gsub("/", "\\")
+        local unc = p:match("^\\\\") and "\\\\" or ""
+        local rest = (unc ~= "") and p:sub(3) or p
+        rest = rest:gsub("\\+", "\\")
+        p = (unc .. rest):gsub("\\+$", "")
+        if p:match("^%a:$") then p = p .. "\\" end
+    else
+        p = p:gsub("/+", "/"):gsub("/+$", "")
+        if p == "" then p = "/" end
+    end
+    return p
+end
+
+local function join_normalized(a, b)
+    return normalize_path(utils.join_path(a, b))
+end
+
 local function get_home_dir()
     if is_windows then
         local up = os.getenv("USERPROFILE")
-        if up and up ~= "" then return up end
+        if up and up ~= "" then return normalize_path(up) end
         local d, p = os.getenv("HOMEDRIVE"), os.getenv("HOMEPATH")
-        if d and p then return d .. p end
+        if d and p then return normalize_path(d .. p) end
     end
-    return os.getenv("HOME") or mp.get_property("working-directory") or utils.getcwd()
+    return normalize_path(os.getenv("HOME") or mp.get_property("working-directory") or utils.getcwd())
 end
 
 local function get_temp_dir()
     if is_windows then
-        return (os.getenv("TEMP") or os.getenv("TMP") or get_home_dir()):gsub("/", "\\"):gsub("\\+$", "")
+        return normalize_path(os.getenv("TEMP") or os.getenv("TMP") or get_home_dir())
     end
-    return (os.getenv("TMPDIR") or "/tmp"):gsub("/+$", "")
+    return normalize_path(os.getenv("TMPDIR") or "/tmp")
 end
 
 local function get_clips_dir(video_path)
     video_path = decode_file_uri(video_path)
     local dir
     if is_url(video_path) then
-        dir = utils.join_path(get_home_dir(), "Videos")
+        dir = join_normalized(get_home_dir(), "Videos")
     else
         dir = utils.split_path(video_path)
         if dir == "" or not is_abs_path(dir) then
@@ -273,13 +297,7 @@ local function get_clips_dir(video_path)
             dir = utils.join_path(wd, dir)
         end
     end
-    local clips_dir = utils.join_path(dir, options.clips_folder)
-    if is_windows then
-        clips_dir = clips_dir:gsub("/", "\\"):gsub("\\+$", "")
-    else
-        clips_dir = clips_dir:gsub("/%./", "/"):gsub("/+$", "")
-    end
-    return clips_dir
+    return join_normalized(dir, options.clips_folder)
 end
 
 local function sanitize_filename(name)
@@ -294,8 +312,7 @@ local function find_unique_filename(clips_dir, base_name, start_t, end_t, format
     local n = 2
     while true do
         local candidate = string.format("%s (%d).%s", stem, n, format)
-        local candidate_path = utils.join_path(clips_dir, candidate)
-        if is_windows then candidate_path = candidate_path:gsub("/", "\\") end
+        local candidate_path = join_normalized(clips_dir, candidate)
         if not utils.file_info(candidate_path) then
             return candidate, candidate_path, n
         end
@@ -304,9 +321,10 @@ local function find_unique_filename(clips_dir, base_name, start_t, end_t, format
 end
 
 local function ensure_dir(dir)
+    dir = normalize_path(dir)
     if utils.file_info(dir) then return true end
     if is_windows then
-        local ps_path = dir:gsub("/", "\\"):gsub("'", "''")
+        local ps_path = dir:gsub("'", "''")
         mp.command_native({
             name = "subprocess",
             args = {
@@ -330,8 +348,7 @@ local function ensure_dir(dir)
 end
 
 local function ensure_progress_reporter()
-    local reporter_path = utils.join_path(get_temp_dir(), "mpv_quick_clip_reporter_v1.lua")
-    if is_windows then reporter_path = reporter_path:gsub("/", "\\") end
+    local reporter_path = join_normalized(get_temp_dir(), "mpv_quick_clip_reporter_v1.lua")
     if utils.file_info(reporter_path) then return reporter_path end
     local f = io.open(reporter_path, "w")
     if not f then return nil end
@@ -364,9 +381,9 @@ local function path_to_file_uri(filepath)
 end
 
 local function copy_file_to_clipboard(filepath, on_done)
+    filepath = normalize_path(filepath)
     if is_windows then
-        local win_path = filepath:gsub("/", "\\")
-        local ps_path = win_path:gsub("'", "''")
+        local ps_path = filepath:gsub("'", "''")
         mp.command_native_async({
             name = "subprocess",
             args = {
@@ -1173,18 +1190,14 @@ local function export_clip(format)
     local base_name = sanitize_filename(raw_name)
     local filename = string.format("%s [%s-%s].%s",
         base_name, fmt_time(start_t, true), fmt_time(end_t, true), format)
-    local out_path = utils.join_path(clips_dir, filename)
-    if is_windows then
-        out_path = out_path:gsub("/", "\\")
-    end
+    local out_path = join_normalized(clips_dir, filename)
 
     local function start_encode(final_filename, final_out_path)
         local reporter_path = ensure_progress_reporter()
         local prog_file = nil
         if reporter_path then
-            prog_file = utils.join_path(get_temp_dir(),
+            prog_file = join_normalized(get_temp_dir(),
                 string.format("mpv_qc_prog_%d_%d.txt", os.time(), math.random(100000, 999999)))
-            if is_windows then prog_file = prog_file:gsub("/", "\\") end
         end
 
         state.encode_cancelled = false
@@ -1274,7 +1287,6 @@ local function export_clip(format)
         try_next(1)
     end
 
-    -- Prompt if a clip with the same filename already exists
     if utils.file_info(out_path) then
         local alt_filename, alt_out_path, alt_num = find_unique_filename(clips_dir, base_name, start_t, end_t, format)
         show_overwrite_prompt(filename, out_path, alt_filename, alt_out_path, alt_num, format, start_encode)
@@ -1298,13 +1310,10 @@ local function open_clips_folder()
     show_toast("info", "Opening clips folder", clips_dir, nil, 3)
 
     if is_windows then
-        local ps_path = clips_dir:gsub("/", "\\"):gsub("'", "''")
+        local ps_path = clips_dir:gsub("'", "''")
         local ps_cmd =
-            "$psi = New-Object System.Diagnostics.ProcessStartInfo; " ..
-            "$psi.FileName = '" .. ps_path .. "'; " ..
-            "$psi.UseShellExecute = $true; " ..
-            "$psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal; " ..
-            "[void][System.Diagnostics.Process]::Start($psi)"
+            "$p = [System.IO.Path]::GetFullPath('" .. ps_path .. "'); " ..
+            "if (Test-Path -LiteralPath $p) { (New-Object -ComObject Shell.Application).Open($p) } else { exit 1 }"
         mp.command_native_async({
             name = "subprocess",
             args = {
