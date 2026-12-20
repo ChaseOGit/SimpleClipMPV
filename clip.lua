@@ -24,26 +24,25 @@ local options = {
     ui_scale = 1.0,         -- Overall UI scale multiplier (e.g. 0.85, 1.0, 1.2)
 }
 
--- Theme palette (ASS uses BBGGRR hex order)
+-- Neutral obsidian & warm muted palette (ASS uses BBGGRR hex order)
 local THEME = {
-    bg      = "1C1816", -- deep slate
-    bg_a    = "1C",     -- card transparency (00=opaque, FF=invisible)
-    border  = "4A403A",
-    key_bg  = "342D29",
-    track   = "36302C",
-    accent  = "F8BD38", -- sky blue (#38BDF8)
-    green   = "80DE4A", -- green (#4ADE80)
-    amber   = "24BFFB", -- amber (#FBBF24)
-    red     = "7171F8", -- coral red (#F87171)
-    text    = "F8F4F0", -- crisp off-white
-    muted   = "A69C92", -- muted gray
-    dim     = "786E66",
+    bg        = "121212", -- neutral dark obsidian
+    bg_a      = "58",     -- smoked glass transparency (00=opaque, FF=invisible)
+    border    = "545250", -- subtle hairline border
+    key_bg    = "262626", -- neutral keycap fill
+    track     = "42403E", -- bar track
+    accent    = "8AD4E8", -- warm champagne gold (#E8D48A)
+    green     = "8FC49E", -- muted sage (#9EC48F)
+    amber     = "72AEE0", -- warm ochre (#E0AE72)
+    red       = "8282DE", -- soft terracotta (#DE8282)
+    text      = "F4F2EE", -- crisp off-white
+    secondary = "D8D4CE", -- high-contrast light neutral (never greyed out)
 }
 
 local MP4_QUALITY_ORDER = { "small", "balanced", "source", "lossless" }
 local MP4_PRESETS = {
     small    = { crf = 26, hw_q = 28, hw_bitrate = 2500,  audio = 128, label = "small • compact",         action_hint = "small • with audio",       color = THEME.green  },
-    balanced = { crf = 21, hw_q = 23, hw_bitrate = 6000,  audio = 160, label = "balanced • standard",     action_hint = "balanced • with audio",    color = THEME.accent },
+    balanced = { crf = 21, hw_q = 23, hw_bitrate = 6000,  audio = 160, label = "balanced • standard",     action_hint = "balanced • with audio",    color = THEME.text   },
     source   = { crf = 16, hw_q = 18, hw_bitrate = 12000, audio = 192, label = "source • near-lossless",  action_hint = "source • with audio",      color = THEME.accent },
     lossless = { crf = 0,  hw_q = 0,  hw_bitrate = 50000, audio = 320, label = "lossless • huge/editors", action_hint = "lossless • huge file",     color = THEME.amber  },
 }
@@ -432,7 +431,7 @@ local function draw_round_box(ass, x0, y0, x1, y1, radius, fill_hex, fill_alpha,
     local tags = string.format("{\\an7\\pos(0,0)\\bord%g\\shad0\\1c&H%s&\\1a&H%s&",
         bord, fill_hex, fill_alpha or "00")
     if bord > 0 and border_hex then
-        tags = tags .. string.format("\\3c&H%s&\\3a&H30&", border_hex)
+        tags = tags .. string.format("\\3c&H%s&\\3a&H48&", border_hex)
     end
     tags = tags .. "}"
     ass:new_event()
@@ -448,21 +447,21 @@ end
 
 local function draw_text(ass, x, y, size, color_hex, text, align, bold)
     ass:new_event()
-    ass:append(string.format("{\\an%d\\pos(%.1f,%.1f)\\bord0\\shad0\\fs%.1f\\1c&H%s&\\b%d}%s",
+    ass:append(string.format("{\\an%d\\pos(%.1f,%.1f)\\bord0.8\\shad0\\3c&H000000&\\3a&H66&\\fs%.1f\\1c&H%s&\\b%d}%s",
         align or 7, x, y, size, color_hex or THEME.text, bold and 1 or 0, text))
 end
 
 local function draw_keycap(ass, x, y, key_label, s)
     local kw = math.max(22 * s, (#key_label * 9 + 12) * s)
     local kh = 20 * s
-    draw_round_box(ass, x, y, x + kw, y + kh, 4 * s, THEME.key_bg, "00", THEME.border, 1)
+    draw_round_box(ass, x, y, x + kw, y + kh, 4 * s, THEME.key_bg, "28", THEME.border, 1)
     draw_text(ass, x + kw / 2, y + kh / 2, 13 * s, THEME.accent, ass_escape(key_label), 5, true)
     return kw
 end
 
 local function draw_progress_bar(ass, x, y, w, h, pct, has_pos, format, anim_tick, s)
     local r = h / 2
-    draw_round_box(ass, x, y, x + w, y + h, r, THEME.track, "00", nil, 0)
+    draw_round_box(ass, x, y, x + w, y + h, r, THEME.track, "30", nil, 0)
 
     local finalizing_gif = (format == "gif") and has_pos and (pct >= 0.98)
     if has_pos and not finalizing_gif then
@@ -551,13 +550,12 @@ local function draw_toast_card(ass, x, y, w, s)
         icon = "✕"
     end
 
-    local pad = 12 * s
+    local pad = 13 * s
     local h = pad * 2 + 20 * s
     if t.subtitle and t.subtitle ~= "" then h = h + 18 * s end
     if t.detail and t.detail ~= "" then h = h + 17 * s end
 
     draw_round_box(ass, x, y, x + w, y + h, 8 * s, THEME.bg, THEME.bg_a, THEME.border, 1)
-    draw_round_box(ass, x, y + 6 * s, x + 4 * s, y + h - 6 * s, 2 * s, accent, "00", nil, 0)
 
     local tx = x + 16 * s
     local cy = y + pad
@@ -566,11 +564,11 @@ local function draw_toast_card(ass, x, y, w, s)
     cy = cy + 20 * s
 
     if t.subtitle and t.subtitle ~= "" then
-        draw_text(ass, tx + 18 * s, cy, 13.5 * s, THEME.muted, ass_escape(truncate_text(t.subtitle, 54)), 7, false)
+        draw_text(ass, tx + 18 * s, cy, 13.5 * s, THEME.secondary, ass_escape(truncate_text(t.subtitle, 54)), 7, false)
         cy = cy + 18 * s
     end
     if t.detail and t.detail ~= "" then
-        draw_text(ass, tx + 18 * s, cy, 12.5 * s, THEME.dim, ass_escape(truncate_text(t.detail, 56)), 7, false)
+        draw_text(ass, tx + 18 * s, cy, 12.5 * s, THEME.secondary, ass_escape(truncate_text(t.detail, 56)), 7, false)
     end
     return h
 end
@@ -580,10 +578,9 @@ local function draw_floating_progress(ass, x, y, w, s)
     local h = 92 * s
 
     draw_round_box(ass, x, y, x + w, y + h, 8 * s, THEME.bg, THEME.bg_a, THEME.border, 1)
-    draw_round_box(ass, x, y + 8 * s, x + 4 * s, y + h - 8 * s, 2 * s, THEME.accent, "00", nil, 0)
 
     local ix = x + 16 * s
-    local iw = w - 28 * s
+    local iw = w - 32 * s
     local cy = y + pad
 
     local fmt_name = (state.encode_format or ""):upper()
@@ -608,22 +605,21 @@ local function draw_floating_progress(ass, x, y, w, s)
     local elapsed = math.max(0, mp.get_time() - state.encode_started_at)
     local clip_dur = math.max(0, state.encode_end_t - state.encode_start_t)
     local left_meta = string.format("%.1fs elapsed  •  %.1fs clip  •  %s", elapsed, clip_dur, state.encode_tag or "")
-    draw_text(ass, ix, cy, 12.5 * s, THEME.muted, ass_escape(truncate_text(left_meta, 44)), 7, false)
-    draw_text(ass, ix + iw, cy, 12 * s, THEME.dim, "Shift+W → x cancel", 9, false)
+    draw_text(ass, ix, cy, 12.5 * s, THEME.secondary, ass_escape(truncate_text(left_meta, 44)), 7, false)
+    draw_text(ass, ix + iw, cy, 12 * s, THEME.secondary, "Shift+W → x cancel", 9, false)
 
     return h
 end
 
 local function draw_main_menu(ass, x, y, w, s)
-    local ix = x + 18 * s
-    local iw = w - 34 * s
+    local ix = x + 16 * s
+    local iw = w - 32 * s
 
     local is_encoding = (state.encode_handle ~= nil)
     local card_h = (is_encoding and 410 or 364) * s
 
-    -- Card background + left accent stripe
+    -- Clean smoked-glass card (no left accent bar)
     draw_round_box(ass, x, y, x + w, y + card_h, 10 * s, THEME.bg, THEME.bg_a, THEME.border, 1)
-    draw_round_box(ass, x, y + 10 * s, x + 4 * s, y + card_h - 10 * s, 2 * s, THEME.accent, "00", nil, 0)
 
     local cy = y + 14 * s
 
@@ -632,30 +628,30 @@ local function draw_main_menu(ass, x, y, w, s)
     local subs_on = mp.get_property_bool("sub-visibility", true)
     local pill_col = subs_on and THEME.green or THEME.red
     local pill_txt = subs_on and "● SUBS ON" or "○ SUBS OFF"
-    draw_text(ass, ix + iw, cy + 3 * s, 13.5 * s, pill_col, pill_txt .. " {\\1c&H" .. THEME.dim .. "&}[v]", 9, true)
+    draw_text(ass, ix + iw, cy + 3 * s, 13.5 * s, pill_col, pill_txt .. " {\\1c&H" .. THEME.secondary .. "&}[v]", 9, true)
 
     cy = cy + 30 * s
-    draw_round_box(ass, ix, cy, ix + iw, cy + 1, 0, THEME.border, "55", nil, 0)
+    draw_round_box(ass, ix, cy, ix + iw, cy + 1, 0, THEME.border, "66", nil, 0)
     cy = cy + 12 * s
 
     -- Start / End timestamps
     local kw1 = draw_keycap(ass, ix, cy, "1", s)
-    draw_text(ass, ix + kw1 + 8 * s, cy + 2 * s, 14.5 * s, THEME.muted, "Start ", 7, false)
+    draw_text(ass, ix + kw1 + 8 * s, cy + 2 * s, 14.5 * s, THEME.secondary, "Start ", 7, false)
     draw_text(ass, ix + kw1 + 52 * s, cy + 2 * s, 14.5 * s,
-        state.start_time and THEME.text or THEME.dim, fmt_time(state.start_time), 7, true)
+        state.start_time and THEME.text or THEME.secondary, fmt_time(state.start_time), 7, true)
 
     local mid_x = ix + iw * 0.52
     local kw2 = draw_keycap(ass, mid_x, cy, "2", s)
-    draw_text(ass, mid_x + kw2 + 8 * s, cy + 2 * s, 14.5 * s, THEME.muted, "End ", 7, false)
+    draw_text(ass, mid_x + kw2 + 8 * s, cy + 2 * s, 14.5 * s, THEME.secondary, "End ", 7, false)
     draw_text(ass, mid_x + kw2 + 42 * s, cy + 2 * s, 14.5 * s,
-        state.end_time and THEME.text or THEME.dim, fmt_time(state.end_time), 7, true)
+        state.end_time and THEME.text or THEME.secondary, fmt_time(state.end_time), 7, true)
 
     -- Mini visual timeline bar
     cy = cy + 30 * s
     local bar_h = 8 * s
     local total_dur = mp.get_property_number("duration") or 0
     local now_pos = mp.get_property_number("time-pos") or 0
-    draw_round_box(ass, ix, cy, ix + iw, cy + bar_h, bar_h / 2, THEME.track, "00", nil, 0)
+    draw_round_box(ass, ix, cy, ix + iw, cy + bar_h, bar_h / 2, THEME.track, "30", nil, 0)
 
     if total_dur > 0 then
         local eff_end = state.end_time
@@ -670,7 +666,7 @@ local function draw_main_menu(ass, x, y, w, s)
             local ex = ix + iw * clamp(eff_end / total_dur, 0, 1)
             if ex - sx < 4 * s then ex = math.min(ix + iw, sx + 4 * s) end
             draw_round_box(ass, sx, cy, ex, cy + bar_h, bar_h / 2,
-                live_end and THEME.amber or THEME.accent, live_end and "33" or "00", nil, 0)
+                live_end and THEME.amber or THEME.accent, live_end and "28" or "00", nil, 0)
         elseif state.start_time then
             local sx = ix + iw * clamp(state.start_time / total_dur, 0, 1)
             draw_round_box(ass, sx - 1.5 * s, cy - 2 * s, sx + 1.5 * s, cy + bar_h + 2 * s, 1, THEME.accent, "00", nil, 0)
@@ -689,13 +685,13 @@ local function draw_main_menu(ass, x, y, w, s)
         local suffix = state.end_time and "" or " (live)"
         draw_text(ass, ix, cy, 13.5 * s, dur_col, string.format("● Clip: %.1fs%s", dur, suffix), 7, true)
     else
-        draw_text(ass, ix, cy, 13 * s, THEME.dim, "Press 1 to mark start, then 2 (or export directly)", 7, false)
+        draw_text(ass, ix, cy, 13 * s, THEME.secondary, "Press 1 for start, then 2 (or export directly)", 7, false)
     end
-    draw_text(ass, ix + iw, cy, 12.5 * s, THEME.dim, "! / @ jump", 9, false)
+    draw_text(ass, ix + iw, cy, 12.5 * s, THEME.secondary, "! / @ jump", 9, false)
 
     cy = cy + 26 * s
 
-    -- Preview, Encoder & MP4 Quality rows
+    -- Preview, Encoder & MP4 Quality rows (all crisp, never greyed out)
     local kwp = draw_keycap(ass, ix, cy, "p", s)
     draw_text(ass, ix + kwp + 10 * s, cy + 2 * s, 14.5 * s,
         state.previewing and THEME.green or THEME.text,
@@ -707,17 +703,17 @@ local function draw_main_menu(ass, x, y, w, s)
     if enc_label == "auto" and state.resolved_mp4 then
         enc_label = "auto → " .. state.resolved_mp4
     end
-    draw_text(ass, ix + kwe + 10 * s, cy + 2 * s, 14.5 * s, THEME.muted, "Encoder", 7, false)
+    draw_text(ass, ix + kwe + 10 * s, cy + 2 * s, 14.5 * s, THEME.text, "Encoder", 7, false)
     draw_text(ass, ix + iw, cy + 2 * s, 14 * s, THEME.accent, ass_escape(enc_label), 9, true)
 
     cy = cy + 28 * s
     local kwq = draw_keycap(ass, ix, cy, "q", s)
     local q_preset = MP4_PRESETS[state.mp4_quality] or MP4_PRESETS.source
-    draw_text(ass, ix + kwq + 10 * s, cy + 2 * s, 14.5 * s, THEME.muted, "MP4 Quality", 7, false)
+    draw_text(ass, ix + kwq + 10 * s, cy + 2 * s, 14.5 * s, THEME.text, "MP4 Quality", 7, false)
     draw_text(ass, ix + iw, cy + 2 * s, 14 * s, q_preset.color, ass_escape(q_preset.label), 9, true)
 
     cy = cy + 30 * s
-    draw_round_box(ass, ix, cy, ix + iw, cy + 1, 0, THEME.border, "55", nil, 0)
+    draw_round_box(ass, ix, cy, ix + iw, cy + 1, 0, THEME.border, "66", nil, 0)
     cy = cy + 12 * s
 
     -- Export actions
@@ -731,7 +727,7 @@ local function draw_main_menu(ass, x, y, w, s)
         local kw = draw_keycap(ass, ix, cy, act[1], s)
         draw_text(ass, ix + kw + 10 * s, cy + 2 * s, 14.5 * s, THEME.text, act[2], 7, true)
         if act[3] ~= "" then
-            local hint_col = (act[1] == "m" and state.mp4_quality == "lossless") and THEME.amber or THEME.muted
+            local hint_col = (act[1] == "m" and state.mp4_quality == "lossless") and THEME.amber or THEME.secondary
             draw_text(ass, ix + iw, cy + 3 * s, 12.5 * s, hint_col, act[3], 9, false)
         end
         cy = cy + 27 * s
@@ -750,8 +746,8 @@ local function draw_main_menu(ass, x, y, w, s)
 
     -- Footer hint
     cy = y + card_h - 24 * s
-    draw_text(ass, ix, cy, 12 * s, THEME.dim, "Space / ← → scrub  •  , . frame step", 7, false)
-    draw_text(ass, ix + iw, cy, 12 * s, THEME.dim, "ESC close", 9, false)
+    draw_text(ass, ix, cy, 12 * s, THEME.secondary, "Space / ← → scrub  •  , . frame step", 7, false)
+    draw_text(ass, ix + iw, cy, 12 * s, THEME.secondary, "ESC close", 9, false)
 
     return card_h
 end
