@@ -14,15 +14,13 @@ local options = {
     keybind = "W",          -- Shift+W to open/close menu
     clips_folder = "clips", -- Subfolder created next to the video (or ~/Videos/clips for streams)
     encoder = "auto",       -- "auto", "cpu", "nvenc", "amf", "qsv", "videotoolbox", "mf", "vp8"
+    mp4_quality = "source", -- Default MP4 quality: "small", "balanced", "source", "lossless"
     hdr_tonemap = true,     -- Automatically tone-map HDR (PQ/HLG) clips to SDR
     gif_fps = 15,           -- GIF framerate
     gif_max_height = 480,   -- Max GIF height (keeps 480p DVDs native, shrinks 1080p)
     webm_crf = 30,          -- WebM VP9 quality (lower = higher quality / bigger file)
     webm_audio_kbps = 96,   -- WebM audio bitrate
-    mp4_crf = 16,           -- MP4 quality (16 = visually lossless for libx264; ~18 for HW)
-    mp4_hw_bitrate = 12000, -- Fallback bitrate (kbps) for VideoToolbox / Media Foundation
-    mp4_preset = "medium",  -- libx264 preset (fast, medium, slow)
-    mp4_audio_kbps = 192,   -- MP4 audio bitrate
+    mp4_preset = "medium",  -- libx264 speed preset for non-lossless modes (fast, medium, slow)
     ui_scale = 1.0,         -- Overall UI scale multiplier (e.g. 0.85, 1.0, 1.2)
 }
 
@@ -42,6 +40,14 @@ local THEME = {
     dim     = "786E66",
 }
 
+local MP4_QUALITY_ORDER = { "small", "balanced", "source", "lossless" }
+local MP4_PRESETS = {
+    small    = { crf = 26, hw_q = 28, hw_bitrate = 2500,  audio = 128, label = "small • compact",         action_hint = "small • with audio",       color = THEME.green  },
+    balanced = { crf = 21, hw_q = 23, hw_bitrate = 6000,  audio = 160, label = "balanced • standard",     action_hint = "balanced • with audio",    color = THEME.accent },
+    source   = { crf = 16, hw_q = 18, hw_bitrate = 12000, audio = 192, label = "source • near-lossless",  action_hint = "source • with audio",      color = THEME.accent },
+    lossless = { crf = 0,  hw_q = 0,  hw_bitrate = 50000, audio = 320, label = "lossless • huge/editors", action_hint = "lossless • huge file",     color = THEME.amber  },
+}
+
 local overlay = mp.create_osd_overlay("ass-events")
 
 local state = {
@@ -50,6 +56,7 @@ local state = {
     end_time = nil,
     previewing = false,
     encoder_mode = options.encoder,
+    mp4_quality = MP4_PRESETS[options.mp4_quality] and options.mp4_quality or "source",
     resolved_mp4 = nil,
     resolved_webm = nil,
     available_ovcs = nil,
@@ -147,6 +154,14 @@ local function get_encoder_candidates(format)
 
     local mode = state.encoder_mode
     if format == "mp4" then
+        -- True mathematical lossless H.264 requires libx264 (or nvenc lossless fallback)
+        if state.mp4_quality == "lossless" then
+            if mode == "nvenc" then
+                return filter_available({ "h264_nvenc", "libx264" })
+            end
+            return filter_available({ "libx264", "h264_nvenc" })
+        end
+
         if mode == "auto" then
             if state.resolved_mp4 then return { state.resolved_mp4 } end
             if is_macos then
@@ -455,7 +470,6 @@ local function draw_progress_bar(ass, x, y, w, h, pct, has_pos, format, anim_tic
         local bar_col = (pct >= 0.99) and THEME.green or THEME.accent
         draw_round_box(ass, x, y, x + fill_w, y + h, r, bar_col, "00", nil, 0)
     else
-        -- Smooth sweeping shimmer during init or GIF palette finalization
         local base_col = finalizing_gif and THEME.green or THEME.accent
         if finalizing_gif then
             draw_round_box(ass, x, y, x + w, y + h, r, base_col, "88", nil, 0)
@@ -552,7 +566,7 @@ local function draw_toast_card(ass, x, y, w, s)
     cy = cy + 20 * s
 
     if t.subtitle and t.subtitle ~= "" then
-        draw_text(ass, tx + 18 * s, cy, 13.5 * s, THEME.muted, ass_escape(truncate_text(t.subtitle, 52)), 7, false)
+        draw_text(ass, tx + 18 * s, cy, 13.5 * s, THEME.muted, ass_escape(truncate_text(t.subtitle, 54)), 7, false)
         cy = cy + 18 * s
     end
     if t.detail and t.detail ~= "" then
@@ -594,19 +608,18 @@ local function draw_floating_progress(ass, x, y, w, s)
     local elapsed = math.max(0, mp.get_time() - state.encode_started_at)
     local clip_dur = math.max(0, state.encode_end_t - state.encode_start_t)
     local left_meta = string.format("%.1fs elapsed  •  %.1fs clip  •  %s", elapsed, clip_dur, state.encode_tag or "")
-    draw_text(ass, ix, cy, 12.5 * s, THEME.muted, ass_escape(truncate_text(left_meta, 42)), 7, false)
+    draw_text(ass, ix, cy, 12.5 * s, THEME.muted, ass_escape(truncate_text(left_meta, 44)), 7, false)
     draw_text(ass, ix + iw, cy, 12 * s, THEME.dim, "Shift+W → x cancel", 9, false)
 
     return h
 end
 
 local function draw_main_menu(ass, x, y, w, s)
-    local pad = 16 * s
     local ix = x + 18 * s
     local iw = w - 34 * s
 
     local is_encoding = (state.encode_handle ~= nil)
-    local card_h = (is_encoding and 372 or 326) * s
+    local card_h = (is_encoding and 410 or 364) * s
 
     -- Card background + left accent stripe
     draw_round_box(ass, x, y, x + w, y + card_h, 10 * s, THEME.bg, THEME.bg_a, THEME.border, 1)
@@ -663,7 +676,6 @@ local function draw_main_menu(ass, x, y, w, s)
             draw_round_box(ass, sx - 1.5 * s, cy - 2 * s, sx + 1.5 * s, cy + bar_h + 2 * s, 1, THEME.accent, "00", nil, 0)
         end
 
-        -- Live playhead marker
         local px = ix + iw * clamp(now_pos / total_dur, 0, 1)
         draw_round_box(ass, px - 1.5 * s, cy - 3 * s, px + 1.5 * s, cy + bar_h + 3 * s, 1, THEME.text, "00", nil, 0)
     end
@@ -683,7 +695,7 @@ local function draw_main_menu(ass, x, y, w, s)
 
     cy = cy + 26 * s
 
-    -- Preview & Encoder rows
+    -- Preview, Encoder & MP4 Quality rows
     local kwp = draw_keycap(ass, ix, cy, "p", s)
     draw_text(ass, ix + kwp + 10 * s, cy + 2 * s, 14.5 * s,
         state.previewing and THEME.green or THEME.text,
@@ -698,22 +710,29 @@ local function draw_main_menu(ass, x, y, w, s)
     draw_text(ass, ix + kwe + 10 * s, cy + 2 * s, 14.5 * s, THEME.muted, "Encoder", 7, false)
     draw_text(ass, ix + iw, cy + 2 * s, 14 * s, THEME.accent, ass_escape(enc_label), 9, true)
 
+    cy = cy + 28 * s
+    local kwq = draw_keycap(ass, ix, cy, "q", s)
+    local q_preset = MP4_PRESETS[state.mp4_quality] or MP4_PRESETS.source
+    draw_text(ass, ix + kwq + 10 * s, cy + 2 * s, 14.5 * s, THEME.muted, "MP4 Quality", 7, false)
+    draw_text(ass, ix + iw, cy + 2 * s, 14 * s, q_preset.color, ass_escape(q_preset.label), 9, true)
+
     cy = cy + 30 * s
     draw_round_box(ass, ix, cy, ix + iw, cy + 1, 0, THEME.border, "55", nil, 0)
     cy = cy + 12 * s
 
     -- Export actions
     local actions = {
-        { "g", "Export GIF",  "no audio • palette" },
-        { "w", "Export WebM", "small • with audio" },
-        { "m", "Export MP4",  "source quality • with audio" },
+        { "g", "Export GIF",        "no audio • palette" },
+        { "w", "Export WebM",       "small • with audio" },
+        { "m", "Export MP4",        q_preset.action_hint },
         { "o", "Open clips folder", "" },
     }
     for _, act in ipairs(actions) do
         local kw = draw_keycap(ass, ix, cy, act[1], s)
         draw_text(ass, ix + kw + 10 * s, cy + 2 * s, 14.5 * s, THEME.text, act[2], 7, true)
         if act[3] ~= "" then
-            draw_text(ass, ix + iw, cy + 3 * s, 12.5 * s, THEME.muted, act[3], 9, false)
+            local hint_col = (act[1] == "m" and state.mp4_quality == "lossless") and THEME.amber or THEME.muted
+            draw_text(ass, ix + iw, cy + 3 * s, 12.5 * s, hint_col, act[3], 9, false)
         end
         cy = cy + 27 * s
     end
@@ -727,7 +746,6 @@ local function draw_main_menu(ass, x, y, w, s)
         draw_text(ass, ix + iw, cy, 12.5 * s, THEME.red, "[x] Cancel", 9, true)
         cy = cy + 19 * s
         draw_progress_bar(ass, ix, cy, iw, 8 * s, state.encode_pct, state.encode_has_pos, state.encode_format, state.anim_tick, s)
-        cy = cy + 19 * s
     end
 
     -- Footer hint
@@ -781,7 +799,7 @@ end
 
 local HDR_TONEMAP_FILTER = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
 
-local function build_encode_cmd(path, out_path, start_t, end_t, format, encoder, tracks, use_tonemap, reporter_path, prog_file)
+local function build_encode_cmd(path, out_path, start_t, end_t, format, encoder, tracks, use_tonemap, reporter_path, prog_file, mp4_quality_key)
     local cmd = {
         mpv_bin, path,
         "--no-config",
@@ -885,37 +903,47 @@ local function build_encode_cmd(path, out_path, start_t, end_t, format, encoder,
         end
 
         if format == "mp4" then
+            local q = MP4_PRESETS[mp4_quality_key] or MP4_PRESETS.source
+            local is_lossless = (mp4_quality_key == "lossless")
+
             if tracks.aid then
                 table.insert(cmd, "--aid=" .. tostring(tracks.aid))
                 table.insert(cmd, "--oac=aac")
-                table.insert(cmd, "--oacopts=b=" .. tostring(options.mp4_audio_kbps) .. "k")
+                table.insert(cmd, "--oacopts=b=" .. tostring(q.audio) .. "k")
             else
                 table.insert(cmd, "--aid=no")
             end
 
             table.insert(cmd, "--ovc=" .. encoder)
-            local hw_q = math.max(1, options.mp4_crf + 2)
 
             if encoder == "libx264" then
-                table.insert(cmd, string.format("--ovcopts=crf=%d,preset=%s", options.mp4_crf, options.mp4_preset))
+                if is_lossless then
+                    table.insert(cmd, "--ovcopts=crf=0,preset=fast")
+                else
+                    table.insert(cmd, string.format("--ovcopts=crf=%d,preset=%s", q.crf, options.mp4_preset))
+                end
                 table.insert(cmd, "--vf-add=format=yuv420p")
             elseif encoder == "h264_nvenc" then
-                table.insert(cmd, string.format("--ovcopts=rc=vbr,cq=%d,b=0,preset=p5", hw_q))
+                if is_lossless then
+                    table.insert(cmd, "--ovcopts=tune=lossless,rc=constqp,qp=0")
+                else
+                    table.insert(cmd, string.format("--ovcopts=rc=vbr,cq=%d,b=0,preset=p5", q.hw_q))
+                end
                 table.insert(cmd, "--vf-add=format=yuv420p")
             elseif encoder == "h264_amf" then
-                table.insert(cmd, string.format("--ovcopts=rc=cqp,qp_i=%d,qp_p=%d,quality=quality", hw_q, hw_q))
+                table.insert(cmd, string.format("--ovcopts=rc=cqp,qp_i=%d,qp_p=%d,quality=quality", q.hw_q, q.hw_q))
                 table.insert(cmd, "--vf-add=format=nv12")
             elseif encoder == "h264_qsv" then
-                table.insert(cmd, string.format("--ovcopts=global_quality=%d,preset=medium", hw_q))
+                table.insert(cmd, string.format("--ovcopts=global_quality=%d,preset=medium", q.hw_q))
                 table.insert(cmd, "--vf-add=format=nv12")
             elseif encoder == "h264_videotoolbox" then
-                table.insert(cmd, string.format("--ovcopts=b=%dk", options.mp4_hw_bitrate))
+                table.insert(cmd, string.format("--ovcopts=b=%dk", q.hw_bitrate))
                 table.insert(cmd, "--vf-add=format=yuv420p")
             elseif encoder == "h264_mf" then
-                table.insert(cmd, string.format("--ovcopts=b=%dk", options.mp4_hw_bitrate))
+                table.insert(cmd, string.format("--ovcopts=b=%dk", q.hw_bitrate))
                 table.insert(cmd, "--vf-add=format=nv12")
             else
-                table.insert(cmd, string.format("--ovcopts=b=%dk", options.mp4_hw_bitrate))
+                table.insert(cmd, string.format("--ovcopts=b=%dk", q.hw_bitrate))
                 table.insert(cmd, "--vf-add=format=yuv420p")
             end
 
@@ -1014,6 +1042,7 @@ local function export_clip(format)
     local path = mp.get_property("path")
     if not path then return end
 
+    local mp4_quality_key = state.mp4_quality
     local candidates = get_encoder_candidates(format)
     if #candidates == 0 then
         show_toast("error", "No compatible encoder found", "Your mpv build lacks a " .. format:upper() .. " encoder.", nil, 4.5)
@@ -1082,9 +1111,13 @@ local function export_clip(format)
         state.encode_pct = 0
         state.encode_has_pos = false
 
-        local tag = job.tonemap and (job.encoder .. " • HDR→SDR") or job.encoder
+        local tag_parts = { job.encoder }
+        if format == "mp4" then table.insert(tag_parts, mp4_quality_key) end
+        if job.tonemap then table.insert(tag_parts, "HDR→SDR") end
+        local tag = table.concat(tag_parts, " • ")
+
         state.encode_tag = tag
-        local cmd = build_encode_cmd(path, out_path, start_t, end_t, format, job.encoder, tracks, job.tonemap, reporter_path, prog_file)
+        local cmd = build_encode_cmd(path, out_path, start_t, end_t, format, job.encoder, tracks, job.tonemap, reporter_path, prog_file, mp4_quality_key)
         msg.info("Running: " .. table.concat(cmd, " "))
 
         state.encode_handle = mp.command_native_async({
@@ -1107,8 +1140,12 @@ local function export_clip(format)
                 cleanup_encode_state()
 
                 if state.encoder_mode == "auto" then
-                    if format == "mp4" then state.resolved_mp4 = job.encoder end
-                    if format == "webm" then state.resolved_webm = job.encoder end
+                    if format == "mp4" and mp4_quality_key ~= "lossless" then
+                        state.resolved_mp4 = job.encoder
+                    end
+                    if format == "webm" then
+                        state.resolved_webm = job.encoder
+                    end
                 end
 
                 local size_str = fmt_size(out_path)
@@ -1263,6 +1300,17 @@ local menu_keys = {
             end
         end
         state.encoder_mode = modes[(idx % #modes) + 1]
+        render()
+    end,
+    ["q"] = function()
+        local idx = 1
+        for i, q in ipairs(MP4_QUALITY_ORDER) do
+            if q == state.mp4_quality then
+                idx = i
+                break
+            end
+        end
+        state.mp4_quality = MP4_QUALITY_ORDER[(idx % #MP4_QUALITY_ORDER) + 1]
         render()
     end,
     ["g"] = function() export_clip("gif") end,
