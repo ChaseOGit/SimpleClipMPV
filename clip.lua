@@ -3,39 +3,187 @@ local assdraw = require("mp.assdraw")
 local utils = require("mp.utils")
 local msg = require("mp.msg")
 
+math.randomseed(os.time())
+
 local is_windows = package.config:sub(1, 1) == "\\"
+local is_macos = (not is_windows) and (utils.file_info("/System/Library") ~= nil)
 local mpv_bin = is_windows and "mpv.exe" or "mpv"
 
 -- Easy settings you can tweak anytime
 local options = {
     keybind = "W",          -- Shift+W to open/close menu
-    clips_folder = "clips", -- Subfolder created next to the video
+    clips_folder = "clips", -- Subfolder created next to the video (or ~/Videos/clips for streams)
+    encoder = "auto",       -- "auto", "cpu", "nvenc", "amf", "qsv", "videotoolbox", "mf", "vp8"
+    hdr_tonemap = true,     -- Automatically tone-map HDR (PQ/HLG) clips to SDR
     gif_fps = 15,           -- GIF framerate
     gif_max_height = 480,   -- Max GIF height (keeps 480p DVDs native, shrinks 1080p)
-    webm_crf = 30,          -- WebM quality (lower = higher quality / bigger file)
+    webm_crf = 30,          -- WebM VP9 quality (lower = higher quality / bigger file)
     webm_audio_kbps = 96,   -- WebM audio bitrate
-    mp4_crf = 16,           -- MP4 quality (16 = visually lossless; 0 = mathematically lossless)
+    mp4_crf = 16,           -- MP4 quality (16 = visually lossless for libx264; ~18 for HW)
+    mp4_hw_bitrate = 12000, -- Fallback bitrate (kbps) for VideoToolbox / Media Foundation
     mp4_preset = "medium",  -- libx264 preset (fast, medium, slow)
     mp4_audio_kbps = 192,   -- MP4 audio bitrate
-    font_size = 26,
+    ui_scale = 1.0,         -- Overall UI scale multiplier (e.g. 0.85, 1.0, 1.2)
 }
+
+-- Theme palette (ASS uses BBGGRR hex order)
+local THEME = {
+    bg      = "1C1816", -- deep slate
+    bg_a    = "1C",     -- card transparency (00=opaque, FF=invisible)
+    border  = "4A403A",
+    key_bg  = "342D29",
+    track   = "36302C",
+    accent  = "F8BD38", -- sky blue (#38BDF8)
+    green   = "80DE4A", -- green (#4ADE80)
+    amber   = "24BFFB", -- amber (#FBBF24)
+    red     = "7171F8", -- coral red (#F87171)
+    text    = "F8F4F0", -- crisp off-white
+    muted   = "A69C92", -- muted gray
+    dim     = "786E66",
+}
+
+local overlay = mp.create_osd_overlay("ass-events")
 
 local state = {
     visible = false,
     start_time = nil,
     end_time = nil,
     previewing = false,
+    encoder_mode = options.encoder,
+    resolved_mp4 = nil,
+    resolved_webm = nil,
+    available_ovcs = nil,
+    -- Active encode tracking
     encode_handle = nil,
     encode_out_path = nil,
+    encode_prog_file = nil,
     encode_cancelled = false,
+    encode_format = nil,
+    encode_tag = nil,
+    encode_start_t = 0,
+    encode_end_t = 0,
+    encode_started_at = 0,
+    encode_pct = 0,
+    encode_has_pos = false,
+    -- Toast notification
+    toast = nil,
+    toast_timer = nil,
+    -- UI refresh timer (active only while menu open or encoding)
+    ui_timer = nil,
+    anim_tick = 0,
 }
 
-local function notify(text, duration)
-    mp.osd_message(text, duration or 4)
+-- Probe available encoders once in the background
+mp.command_native_async({
+    name = "subprocess",
+    args = { mpv_bin, "--no-config", "--ovc=help" },
+    playback_only = false,
+    capture_stdout = true,
+}, function(success, res)
+    if not (success and res and res.stdout) then return end
+    local ovcs = {}
+    for codec in res.stdout:gmatch("%-%-ovc=([%w_%-]+)") do
+        ovcs[codec] = true
+    end
+    state.available_ovcs = ovcs
+end)
+
+local function clamp(val, lo, hi)
+    if val < lo then return lo end
+    if val > hi then return hi end
+    return val
+end
+
+local function ass_escape(s)
+    return tostring(s or "")
+        :gsub("\\", "\\\226\128\139")
+        :gsub("{", "\\{")
+        :gsub("}", "\\}")
+end
+
+local function truncate_text(s, max_len)
+    s = tostring(s or "")
+    if #s <= max_len then return s end
+    return s:sub(1, max_len - 1) .. "…"
+end
+
+local function has_ovc(name)
+    if not state.available_ovcs then return true end
+    return state.available_ovcs[name] == true
+end
+
+local function filter_available(list)
+    local out = {}
+    local seen = {}
+    for _, enc in ipairs(list) do
+        if has_ovc(enc) and not seen[enc] then
+            table.insert(out, enc)
+            seen[enc] = true
+        end
+    end
+    return out
+end
+
+local function get_encoder_cycle()
+    local modes = { "auto", "cpu" }
+    if is_macos then
+        if has_ovc("h264_videotoolbox") then table.insert(modes, "videotoolbox") end
+    elseif is_windows then
+        if has_ovc("h264_nvenc") then table.insert(modes, "nvenc") end
+        if has_ovc("h264_amf") then table.insert(modes, "amf") end
+        if has_ovc("h264_qsv") then table.insert(modes, "qsv") end
+        if has_ovc("h264_mf") then table.insert(modes, "mf") end
+    else
+        if has_ovc("h264_nvenc") then table.insert(modes, "nvenc") end
+        if has_ovc("h264_qsv") then table.insert(modes, "qsv") end
+        if has_ovc("h264_amf") then table.insert(modes, "amf") end
+    end
+    if has_ovc("libvpx") then table.insert(modes, "vp8") end
+    return modes
+end
+
+local function get_encoder_candidates(format)
+    if format == "gif" then return { "gif" } end
+
+    local mode = state.encoder_mode
+    if format == "mp4" then
+        if mode == "auto" then
+            if state.resolved_mp4 then return { state.resolved_mp4 } end
+            if is_macos then
+                return filter_available({ "h264_videotoolbox", "libx264", "libopenh264" })
+            elseif is_windows then
+                return filter_available({ "h264_nvenc", "h264_amf", "h264_qsv", "h264_mf", "libx264", "libopenh264" })
+            else
+                return filter_available({ "h264_nvenc", "h264_qsv", "h264_amf", "libx264", "libopenh264" })
+            end
+        elseif mode == "cpu" or mode == "vp8" then
+            return filter_available({ "libx264", "libopenh264" })
+        else
+            local map = {
+                nvenc = "h264_nvenc",
+                amf = "h264_amf",
+                qsv = "h264_qsv",
+                videotoolbox = "h264_videotoolbox",
+                mf = "h264_mf",
+            }
+            return filter_available({ map[mode] or "libx264", "libx264", "libopenh264" })
+        end
+    else
+        if mode == "auto" then
+            if state.resolved_webm then return { state.resolved_webm } end
+            return filter_available({ "vp9_qsv", "libvpx-vp9", "libvpx" })
+        elseif mode == "vp8" then
+            return filter_available({ "libvpx", "libvpx-vp9" })
+        elseif mode == "qsv" then
+            return filter_available({ "vp9_qsv", "libvpx-vp9", "libvpx" })
+        else
+            return filter_available({ "libvpx-vp9", "libvpx" })
+        end
+    end
 end
 
 local function fmt_time(sec, for_filename)
-    if not sec then return "not set" end
+    if not sec then return "--:--" end
     local h = math.floor(sec / 3600)
     local m = math.floor((sec % 3600) / 60)
     local s = math.floor(sec % 60)
@@ -53,9 +201,25 @@ local function fmt_size(filepath)
     local info = utils.file_info(filepath)
     if not info or not info.size then return "" end
     if info.size >= 1024 * 1024 then
-        return string.format(" (%.1f MB)", info.size / (1024 * 1024))
+        return string.format("%.1f MB", info.size / (1024 * 1024))
     end
-    return string.format(" (%d KB)", math.floor(info.size / 1024))
+    return string.format("%d KB", math.floor(info.size / 1024))
+end
+
+local function decode_file_uri(p)
+    if not p or not p:match("^file://") then return p end
+    local decoded = p:gsub("^file://", ""):gsub("%%(%x%x)", function(hex)
+        return string.char(tonumber(hex, 16))
+    end)
+    if is_windows and decoded:match("^/%a:") then
+        decoded = decoded:sub(2)
+    end
+    return decoded
+end
+
+local function is_url(p)
+    p = decode_file_uri(p)
+    return p and p:match("^[%a][%w+.-]*://") ~= nil
 end
 
 local function is_abs_path(p)
@@ -65,25 +229,65 @@ local function is_abs_path(p)
     return p:match("^/") ~= nil
 end
 
-local function get_clips_dir(video_path)
-    local dir = utils.split_path(video_path)
-    if dir == "" or not is_abs_path(dir) then
-        dir = utils.join_path(utils.getcwd(), dir)
-    end
+local function get_home_dir()
     if is_windows then
-        dir = dir:gsub("/", "\\"):gsub("\\+$", "")
-    else
-        dir = dir:gsub("/%./", "/"):gsub("/+$", "")
+        local up = os.getenv("USERPROFILE")
+        if up and up ~= "" then return up end
+        local d, p = os.getenv("HOMEDRIVE"), os.getenv("HOMEPATH")
+        if d and p then return d .. p end
     end
-    return utils.join_path(dir, options.clips_folder)
+    return os.getenv("HOME") or mp.get_property("working-directory") or utils.getcwd()
+end
+
+local function get_temp_dir()
+    if is_windows then
+        return (os.getenv("TEMP") or os.getenv("TMP") or get_home_dir()):gsub("/", "\\"):gsub("\\+$", "")
+    end
+    return (os.getenv("TMPDIR") or "/tmp"):gsub("/+$", "")
+end
+
+local function get_clips_dir(video_path)
+    video_path = decode_file_uri(video_path)
+    local dir
+    if is_url(video_path) then
+        dir = utils.join_path(get_home_dir(), "Videos")
+    else
+        dir = utils.split_path(video_path)
+        if dir == "" or not is_abs_path(dir) then
+            local wd = mp.get_property("working-directory") or utils.getcwd()
+            dir = utils.join_path(wd, dir)
+        end
+    end
+    local clips_dir = utils.join_path(dir, options.clips_folder)
+    if is_windows then
+        clips_dir = clips_dir:gsub("/", "\\"):gsub("\\+$", "")
+    else
+        clips_dir = clips_dir:gsub("/%./", "/"):gsub("/+$", "")
+    end
+    return clips_dir
+end
+
+local function sanitize_filename(name)
+    name = (name or "clip"):gsub('[<>:"/\\|?*%c]', ""):gsub("%s+", " "):match("^%s*(.-)%s*$")
+    if name == "" then name = "clip" end
+    if #name > 80 then name = name:sub(1, 80):match("^(.-)%s*$") end
+    return name
 end
 
 local function ensure_dir(dir)
-    if utils.file_info(dir) then return end
+    if utils.file_info(dir) then return true end
     if is_windows then
+        local ps_path = dir:gsub("/", "\\"):gsub("'", "''")
         mp.command_native({
             name = "subprocess",
-            args = { "cmd", "/c", "mkdir", dir },
+            args = {
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle", "Hidden",
+                "-Command",
+                "[void][System.IO.Directory]::CreateDirectory('" .. ps_path .. "')",
+            },
             playback_only = false,
         })
     else
@@ -93,6 +297,34 @@ local function ensure_dir(dir)
             playback_only = false,
         })
     end
+    return utils.file_info(dir) ~= nil
+end
+
+local function ensure_progress_reporter()
+    local reporter_path = utils.join_path(get_temp_dir(), "mpv_quick_clip_reporter_v1.lua")
+    if is_windows then reporter_path = reporter_path:gsub("/", "\\") end
+    if utils.file_info(reporter_path) then return reporter_path end
+    local f = io.open(reporter_path, "w")
+    if not f then return nil end
+    f:write([[
+local mp = require("mp")
+local out = mp.get_opt("qc_prog")
+if not out or out == "" then return end
+local last = -1
+mp.observe_property("time-pos", "number", function(_, val)
+    if not val then return end
+    local now = mp.get_time()
+    if now - last < 0.1 then return end
+    last = now
+    local f = io.open(out, "w")
+    if f then
+        f:write(string.format("%.3f", val))
+        f:close()
+    end
+end)
+]])
+    f:close()
+    return reporter_path
 end
 
 local function path_to_file_uri(filepath)
@@ -116,6 +348,23 @@ local function copy_file_to_clipboard(filepath, on_done)
                 "-STA",
                 "-Command",
                 "Set-Clipboard -LiteralPath '" .. ps_path .. "'",
+            },
+            playback_only = false,
+            capture_stderr = true,
+        }, function(success, res)
+            local ok = success and res and res.status == 0
+            if not ok then
+                msg.error("Clipboard copy failed:", res and res.stderr or "")
+            end
+            if on_done then on_done(ok) end
+        end)
+    elseif is_macos then
+        local apple_path = filepath:gsub("\\", "\\\\"):gsub('"', '\\"')
+        mp.command_native_async({
+            name = "subprocess",
+            args = {
+                "osascript", "-e",
+                'set the clipboard to (POSIX file "' .. apple_path .. '")',
             },
             playback_only = false,
             capture_stderr = true,
@@ -157,97 +406,382 @@ local function get_selected_tracks()
     return tracks
 end
 
-local function stop_preview()
-    if state.previewing then
-        mp.set_property("ab-loop-a", "no")
-        mp.set_property("ab-loop-b", "no")
-        state.previewing = false
-    end
-end
+-- =========================================================================
+-- Visual Drawing Helpers (ASS Vector Graphics)
+-- =========================================================================
 
-local function draw()
-    if not state.visible then return end
-    local w, h = mp.get_osd_size()
-    local scale = h / 720
-    local ass = assdraw.ass_new()
+local function draw_round_box(ass, x0, y0, x1, y1, radius, fill_hex, fill_alpha, border_hex, border_size)
+    if x1 <= x0 or y1 <= y0 then return end
+    local r = math.min(radius or 0, math.floor((x1 - x0) / 2), math.floor((y1 - y0) / 2))
+    local bord = border_size or 0
+    local tags = string.format("{\\an7\\pos(0,0)\\bord%g\\shad0\\1c&H%s&\\1a&H%s&",
+        bord, fill_hex, fill_alpha or "00")
+    if bord > 0 and border_hex then
+        tags = tags .. string.format("\\3c&H%s&\\3a&H30&", border_hex)
+    end
+    tags = tags .. "}"
     ass:new_event()
-    ass:append("{\\an7}")
-    ass:pos(12 * scale, 12 * scale)
-    ass:append(string.format("{\\fs%.1f}", options.font_size * scale))
-
-    local subs_status = mp.get_property_bool("sub-visibility", true) and "ON" or "OFF"
-    ass:append("{\\b1}Quick Clipper{\\b0}  (Subs: " .. subs_status .. " — v to toggle)\\N\\N")
-
-    if state.encode_handle then
-        ass:append("{\\b1}Encoding in progress...{\\b0}  (press {\\b1}x{\\b0} to cancel)\\N\\N")
+    ass:append(tags)
+    ass:draw_start()
+    if r > 0 then
+        ass:round_rect_cw(x0, y0, x1, y1, r)
+    else
+        ass:rect_cw(x0, y0, x1, y1)
     end
-
-    ass:append("{\\b1}1:{\\b0} Set start  (" .. fmt_time(state.start_time) .. ")   [! jump]\\N")
-    ass:append("{\\b1}2:{\\b0} Set end    (" .. fmt_time(state.end_time) .. ")   [@ jump]\\N")
-
-    if state.start_time and state.end_time and state.end_time > state.start_time then
-        ass:append(string.format("   Duration: %.1fs\\N", state.end_time - state.start_time))
-    elseif state.start_time and not state.end_time then
-        ass:append("   (end defaults to current position)\\N")
-    end
-
-    ass:append("{\\b1}p:{\\b0} " .. (state.previewing and "Stop preview" or "Preview loop") .. "\\N\\N")
-    ass:append("{\\b1}g:{\\b0} Export GIF  (no audio)\\N")
-    ass:append("{\\b1}w:{\\b0} Export WebM (small, with audio)\\N")
-    ass:append("{\\b1}m:{\\b0} Export MP4  (source quality, with audio)\\N")
-    ass:append("{\\b1}o:{\\b0} Open clips folder\\N\\N")
-    ass:append("{\\b1}ESC:{\\b0} Close")
-
-    mp.set_osd_ass(w, h, ass.text)
+    ass:draw_stop()
 end
 
-local hide_menu
+local function draw_text(ass, x, y, size, color_hex, text, align, bold)
+    ass:new_event()
+    ass:append(string.format("{\\an%d\\pos(%.1f,%.1f)\\bord0\\shad0\\fs%.1f\\1c&H%s&\\b%d}%s",
+        align or 7, x, y, size, color_hex or THEME.text, bold and 1 or 0, text))
+end
 
-local function export_clip(format)
-    if state.encode_handle then
-        notify("Already encoding! Press Shift+W then x to cancel.")
-        return
+local function draw_keycap(ass, x, y, key_label, s)
+    local kw = math.max(22 * s, (#key_label * 9 + 12) * s)
+    local kh = 20 * s
+    draw_round_box(ass, x, y, x + kw, y + kh, 4 * s, THEME.key_bg, "00", THEME.border, 1)
+    draw_text(ass, x + kw / 2, y + kh / 2, 13 * s, THEME.accent, ass_escape(key_label), 5, true)
+    return kw
+end
+
+local function draw_progress_bar(ass, x, y, w, h, pct, has_pos, format, anim_tick, s)
+    local r = h / 2
+    draw_round_box(ass, x, y, x + w, y + h, r, THEME.track, "00", nil, 0)
+
+    local finalizing_gif = (format == "gif") and has_pos and (pct >= 0.98)
+    if has_pos and not finalizing_gif then
+        local fill_w = math.max(h, w * clamp(pct, 0, 1))
+        local bar_col = (pct >= 0.99) and THEME.green or THEME.accent
+        draw_round_box(ass, x, y, x + fill_w, y + h, r, bar_col, "00", nil, 0)
+    else
+        -- Smooth sweeping shimmer during init or GIF palette finalization
+        local base_col = finalizing_gif and THEME.green or THEME.accent
+        if finalizing_gif then
+            draw_round_box(ass, x, y, x + w, y + h, r, base_col, "88", nil, 0)
+        end
+        local seg_w = w * 0.28
+        local phase = (anim_tick % 20) / 20
+        local sx = x + (w - seg_w) * (0.5 - 0.5 * math.cos(phase * math.pi * 2))
+        draw_round_box(ass, sx, y, sx + seg_w, y + h, r, base_col, "00", nil, 0)
     end
+end
 
-    local start_t = state.start_time
-    local end_t = state.end_time
+local render
 
-    -- Convenience: if only start is set, use current playback position as end
-    if start_t and not end_t then
-        local now = mp.get_property_number("time-pos")
-        if now and now > start_t then
-            end_t = now
-            state.end_time = end_t
+local function poll_encode_progress()
+    if not state.encode_prog_file then return end
+    local f = io.open(state.encode_prog_file, "r")
+    if not f then return end
+    local content = f:read("*a")
+    f:close()
+    local pos = tonumber(content)
+    if pos then
+        local dur = state.encode_end_t - state.encode_start_t
+        if dur > 0 then
+            state.encode_pct = clamp((pos - state.encode_start_t) / dur, 0, 1)
+            state.encode_has_pos = true
         end
     end
+end
 
-    if not start_t or not end_t then
-        notify("Set start (1) and end (2) times first!")
+local function update_ui_timer()
+    local need_timer = state.visible or (state.encode_handle ~= nil)
+    if need_timer and not state.ui_timer then
+        state.ui_timer = mp.add_periodic_timer(0.1, function()
+            state.anim_tick = state.anim_tick + 1
+            if state.encode_handle then
+                poll_encode_progress()
+            end
+            render()
+        end)
+    elseif not need_timer and state.ui_timer then
+        state.ui_timer:kill()
+        state.ui_timer = nil
+    end
+end
+
+local function show_toast(kind, title, subtitle, detail, duration)
+    if state.toast_timer then
+        state.toast_timer:kill()
+        state.toast_timer = nil
+    end
+    state.toast = {
+        kind = kind or "info",
+        title = title or "",
+        subtitle = subtitle,
+        detail = detail,
+    }
+    render()
+    state.toast_timer = mp.add_timeout(duration or 4.5, function()
+        state.toast = nil
+        state.toast_timer = nil
+        render()
+    end)
+end
+
+local function draw_toast_card(ass, x, y, w, s)
+    local t = state.toast
+    if not t then return 0 end
+
+    local accent = THEME.accent
+    local icon = "●"
+    if t.kind == "success" then
+        accent = THEME.green
+        icon = "✓"
+    elseif t.kind == "warn" then
+        accent = THEME.amber
+        icon = "!"
+    elseif t.kind == "error" then
+        accent = THEME.red
+        icon = "✕"
+    end
+
+    local pad = 12 * s
+    local h = pad * 2 + 20 * s
+    if t.subtitle and t.subtitle ~= "" then h = h + 18 * s end
+    if t.detail and t.detail ~= "" then h = h + 17 * s end
+
+    draw_round_box(ass, x, y, x + w, y + h, 8 * s, THEME.bg, THEME.bg_a, THEME.border, 1)
+    draw_round_box(ass, x, y + 6 * s, x + 4 * s, y + h - 6 * s, 2 * s, accent, "00", nil, 0)
+
+    local tx = x + 16 * s
+    local cy = y + pad
+    draw_text(ass, tx, cy, 16 * s, accent, icon, 7, true)
+    draw_text(ass, tx + 18 * s, cy, 16 * s, THEME.text, ass_escape(truncate_text(t.title, 44)), 7, true)
+    cy = cy + 20 * s
+
+    if t.subtitle and t.subtitle ~= "" then
+        draw_text(ass, tx + 18 * s, cy, 13.5 * s, THEME.muted, ass_escape(truncate_text(t.subtitle, 52)), 7, false)
+        cy = cy + 18 * s
+    end
+    if t.detail and t.detail ~= "" then
+        draw_text(ass, tx + 18 * s, cy, 12.5 * s, THEME.dim, ass_escape(truncate_text(t.detail, 56)), 7, false)
+    end
+    return h
+end
+
+local function draw_floating_progress(ass, x, y, w, s)
+    local pad = 14 * s
+    local h = 92 * s
+
+    draw_round_box(ass, x, y, x + w, y + h, 8 * s, THEME.bg, THEME.bg_a, THEME.border, 1)
+    draw_round_box(ass, x, y + 8 * s, x + 4 * s, y + h - 8 * s, 2 * s, THEME.accent, "00", nil, 0)
+
+    local ix = x + 16 * s
+    local iw = w - 28 * s
+    local cy = y + pad
+
+    local fmt_name = (state.encode_format or ""):upper()
+    local finalizing_gif = (state.encode_format == "gif") and state.encode_has_pos and (state.encode_pct >= 0.98)
+    local title = finalizing_gif and ("Finalizing " .. fmt_name .. " palette…") or ("Encoding " .. fmt_name)
+    draw_text(ass, ix, cy, 16 * s, THEME.text, ass_escape(title), 7, true)
+
+    local pct_str
+    if finalizing_gif then
+        pct_str = "99%"
+    elseif state.encode_has_pos then
+        pct_str = string.format("%d%%", math.floor(state.encode_pct * 100 + 0.5))
+    else
+        pct_str = "…"
+    end
+    draw_text(ass, ix + iw, cy, 16 * s, finalizing_gif and THEME.green or THEME.accent, pct_str, 9, true)
+
+    cy = cy + 26 * s
+    draw_progress_bar(ass, ix, cy, iw, 10 * s, state.encode_pct, state.encode_has_pos, state.encode_format, state.anim_tick, s)
+
+    cy = cy + 20 * s
+    local elapsed = math.max(0, mp.get_time() - state.encode_started_at)
+    local clip_dur = math.max(0, state.encode_end_t - state.encode_start_t)
+    local left_meta = string.format("%.1fs elapsed  •  %.1fs clip  •  %s", elapsed, clip_dur, state.encode_tag or "")
+    draw_text(ass, ix, cy, 12.5 * s, THEME.muted, ass_escape(truncate_text(left_meta, 42)), 7, false)
+    draw_text(ass, ix + iw, cy, 12 * s, THEME.dim, "Shift+W → x cancel", 9, false)
+
+    return h
+end
+
+local function draw_main_menu(ass, x, y, w, s)
+    local pad = 16 * s
+    local ix = x + 18 * s
+    local iw = w - 34 * s
+
+    local is_encoding = (state.encode_handle ~= nil)
+    local card_h = (is_encoding and 372 or 326) * s
+
+    -- Card background + left accent stripe
+    draw_round_box(ass, x, y, x + w, y + card_h, 10 * s, THEME.bg, THEME.bg_a, THEME.border, 1)
+    draw_round_box(ass, x, y + 10 * s, x + 4 * s, y + card_h - 10 * s, 2 * s, THEME.accent, "00", nil, 0)
+
+    local cy = y + 14 * s
+
+    -- Header row
+    draw_text(ass, ix, cy, 20 * s, THEME.text, "Quick Clipper", 7, true)
+    local subs_on = mp.get_property_bool("sub-visibility", true)
+    local pill_col = subs_on and THEME.green or THEME.red
+    local pill_txt = subs_on and "● SUBS ON" or "○ SUBS OFF"
+    draw_text(ass, ix + iw, cy + 3 * s, 13.5 * s, pill_col, pill_txt .. " {\\1c&H" .. THEME.dim .. "&}[v]", 9, true)
+
+    cy = cy + 30 * s
+    draw_round_box(ass, ix, cy, ix + iw, cy + 1, 0, THEME.border, "55", nil, 0)
+    cy = cy + 12 * s
+
+    -- Start / End timestamps
+    local kw1 = draw_keycap(ass, ix, cy, "1", s)
+    draw_text(ass, ix + kw1 + 8 * s, cy + 2 * s, 14.5 * s, THEME.muted, "Start ", 7, false)
+    draw_text(ass, ix + kw1 + 52 * s, cy + 2 * s, 14.5 * s,
+        state.start_time and THEME.text or THEME.dim, fmt_time(state.start_time), 7, true)
+
+    local mid_x = ix + iw * 0.52
+    local kw2 = draw_keycap(ass, mid_x, cy, "2", s)
+    draw_text(ass, mid_x + kw2 + 8 * s, cy + 2 * s, 14.5 * s, THEME.muted, "End ", 7, false)
+    draw_text(ass, mid_x + kw2 + 42 * s, cy + 2 * s, 14.5 * s,
+        state.end_time and THEME.text or THEME.dim, fmt_time(state.end_time), 7, true)
+
+    -- Mini visual timeline bar
+    cy = cy + 30 * s
+    local bar_h = 8 * s
+    local total_dur = mp.get_property_number("duration") or 0
+    local now_pos = mp.get_property_number("time-pos") or 0
+    draw_round_box(ass, ix, cy, ix + iw, cy + bar_h, bar_h / 2, THEME.track, "00", nil, 0)
+
+    if total_dur > 0 then
+        local eff_end = state.end_time
+        local live_end = false
+        if state.start_time and not eff_end and now_pos > state.start_time then
+            eff_end = now_pos
+            live_end = true
+        end
+
+        if state.start_time and eff_end and eff_end > state.start_time then
+            local sx = ix + iw * clamp(state.start_time / total_dur, 0, 1)
+            local ex = ix + iw * clamp(eff_end / total_dur, 0, 1)
+            if ex - sx < 4 * s then ex = math.min(ix + iw, sx + 4 * s) end
+            draw_round_box(ass, sx, cy, ex, cy + bar_h, bar_h / 2,
+                live_end and THEME.amber or THEME.accent, live_end and "33" or "00", nil, 0)
+        elseif state.start_time then
+            local sx = ix + iw * clamp(state.start_time / total_dur, 0, 1)
+            draw_round_box(ass, sx - 1.5 * s, cy - 2 * s, sx + 1.5 * s, cy + bar_h + 2 * s, 1, THEME.accent, "00", nil, 0)
+        end
+
+        -- Live playhead marker
+        local px = ix + iw * clamp(now_pos / total_dur, 0, 1)
+        draw_round_box(ass, px - 1.5 * s, cy - 3 * s, px + 1.5 * s, cy + bar_h + 3 * s, 1, THEME.text, "00", nil, 0)
+    end
+
+    -- Duration badge & jump hints
+    cy = cy + 16 * s
+    local disp_end = state.end_time or (state.start_time and now_pos > state.start_time and now_pos or nil)
+    if state.start_time and disp_end and disp_end > state.start_time then
+        local dur = disp_end - state.start_time
+        local dur_col = (dur <= 12) and THEME.green or ((dur <= 30) and THEME.amber or THEME.red)
+        local suffix = state.end_time and "" or " (live)"
+        draw_text(ass, ix, cy, 13.5 * s, dur_col, string.format("● Clip: %.1fs%s", dur, suffix), 7, true)
+    else
+        draw_text(ass, ix, cy, 13 * s, THEME.dim, "Press 1 to mark start, then 2 (or export directly)", 7, false)
+    end
+    draw_text(ass, ix + iw, cy, 12.5 * s, THEME.dim, "! / @ jump", 9, false)
+
+    cy = cy + 26 * s
+
+    -- Preview & Encoder rows
+    local kwp = draw_keycap(ass, ix, cy, "p", s)
+    draw_text(ass, ix + kwp + 10 * s, cy + 2 * s, 14.5 * s,
+        state.previewing and THEME.green or THEME.text,
+        state.previewing and "■ Stop preview loop" or "Preview loop", 7, state.previewing)
+
+    cy = cy + 28 * s
+    local kwe = draw_keycap(ass, ix, cy, "e", s)
+    local enc_label = state.encoder_mode
+    if enc_label == "auto" and state.resolved_mp4 then
+        enc_label = "auto → " .. state.resolved_mp4
+    end
+    draw_text(ass, ix + kwe + 10 * s, cy + 2 * s, 14.5 * s, THEME.muted, "Encoder", 7, false)
+    draw_text(ass, ix + iw, cy + 2 * s, 14 * s, THEME.accent, ass_escape(enc_label), 9, true)
+
+    cy = cy + 30 * s
+    draw_round_box(ass, ix, cy, ix + iw, cy + 1, 0, THEME.border, "55", nil, 0)
+    cy = cy + 12 * s
+
+    -- Export actions
+    local actions = {
+        { "g", "Export GIF",  "no audio • palette" },
+        { "w", "Export WebM", "small • with audio" },
+        { "m", "Export MP4",  "source quality • with audio" },
+        { "o", "Open clips folder", "" },
+    }
+    for _, act in ipairs(actions) do
+        local kw = draw_keycap(ass, ix, cy, act[1], s)
+        draw_text(ass, ix + kw + 10 * s, cy + 2 * s, 14.5 * s, THEME.text, act[2], 7, true)
+        if act[3] ~= "" then
+            draw_text(ass, ix + iw, cy + 3 * s, 12.5 * s, THEME.muted, act[3], 9, false)
+        end
+        cy = cy + 27 * s
+    end
+
+    -- Inline progress bar if currently encoding while menu is open
+    if is_encoding then
+        cy = cy + 4 * s
+        local pct_txt = state.encode_has_pos and string.format("%d%%", math.floor(state.encode_pct * 100 + 0.5)) or "…"
+        draw_text(ass, ix, cy, 13 * s, THEME.accent,
+            "Encoding " .. (state.encode_format or ""):upper() .. " (" .. pct_txt .. ")", 7, true)
+        draw_text(ass, ix + iw, cy, 12.5 * s, THEME.red, "[x] Cancel", 9, true)
+        cy = cy + 19 * s
+        draw_progress_bar(ass, ix, cy, iw, 8 * s, state.encode_pct, state.encode_has_pos, state.encode_format, state.anim_tick, s)
+        cy = cy + 19 * s
+    end
+
+    -- Footer hint
+    cy = y + card_h - 24 * s
+    draw_text(ass, ix, cy, 12 * s, THEME.dim, "Space / ← → scrub  •  , . frame step", 7, false)
+    draw_text(ass, ix + iw, cy, 12 * s, THEME.dim, "ESC close", 9, false)
+
+    return card_h
+end
+
+render = function()
+    local has_content = state.visible or (state.encode_handle ~= nil) or (state.toast ~= nil)
+    if not has_content then
+        overlay:remove()
         return
     end
-    if end_t <= start_t then
-        notify("End time must be after start time!")
-        return
+
+    local w, h = mp.get_osd_size()
+    if not w or w <= 0 or not h or h <= 0 then return end
+
+    local res_y = 720
+    local res_x = math.floor(res_y * (w / h) + 0.5)
+    overlay.res_x = res_x
+    overlay.res_y = res_y
+
+    local s = options.ui_scale
+    local margin = 18 * s
+    local card_w = math.min(430 * s, res_x - margin * 2)
+    local ass = assdraw.ass_new()
+    local next_y = margin
+
+    if state.visible then
+        local mh = draw_main_menu(ass, margin, next_y, card_w, s)
+        next_y = next_y + mh + 10 * s
+    elseif state.encode_handle then
+        local ph = draw_floating_progress(ass, margin, next_y, math.min(400 * s, res_x - margin * 2), s)
+        next_y = next_y + ph + 10 * s
     end
 
-    local path = mp.get_property("path")
-    if not path then return end
-
-    hide_menu()
-
-    local clips_dir = get_clips_dir(path)
-    ensure_dir(clips_dir)
-
-    local base_name = (mp.get_property("filename/no-ext") or "clip"):gsub('[<>:"/\\|?*]', "")
-    local ext = format
-    local filename = string.format("%s [%s-%s].%s",
-        base_name, fmt_time(start_t, true), fmt_time(end_t, true), ext)
-    local out_path = utils.join_path(clips_dir, filename)
-    if is_windows then
-        out_path = out_path:gsub("/", "\\")
+    if state.toast then
+        draw_toast_card(ass, margin, next_y, card_w, s)
     end
 
-    local tracks = get_selected_tracks()
+    overlay.data = ass.text
+    overlay:update()
+end
+
+-- =========================================================================
+-- Encoding Engine
+-- =========================================================================
+
+local HDR_TONEMAP_FILTER = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+
+local function build_encode_cmd(path, out_path, start_t, end_t, format, encoder, tracks, use_tonemap, reporter_path, prog_file)
     local cmd = {
         mpv_bin, path,
         "--no-config",
@@ -257,6 +791,18 @@ local function export_clip(format)
         "--no-pause",
     }
 
+    if reporter_path and prog_file then
+        table.insert(cmd, "--script=" .. reporter_path)
+        table.insert(cmd, "--script-opts-append=qc_prog=" .. prog_file)
+    end
+
+    if is_url(path) then
+        local ytdl_fmt = mp.get_property("ytdl-format")
+        if ytdl_fmt and ytdl_fmt ~= "" then
+            table.insert(cmd, "--ytdl-format=" .. ytdl_fmt)
+        end
+    end
+
     if tracks.vid then table.insert(cmd, "--vid=" .. tostring(tracks.vid)) end
 
     if tracks.sub then
@@ -265,9 +811,25 @@ local function export_clip(format)
         else
             table.insert(cmd, "--sid=" .. tostring(tracks.sub.id))
         end
+        local sub_delay = mp.get_property_number("sub-delay", 0)
+        if sub_delay ~= 0 then
+            table.insert(cmd, "--sub-delay=" .. tostring(sub_delay))
+        end
     else
         table.insert(cmd, "--sid=no")
     end
+
+    local deint = mp.get_property("deinterlace") == "yes"
+    local vparams = mp.get_property_native("video-params") or {}
+    local vid_w = vparams.w or 0
+    local vid_h = vparams.h or 0
+    local disp_w = vparams.dw or vid_w
+    local disp_h = vparams.dh or vid_h
+    local is_anamorphic = (vid_w > 0 and vid_h > 0) and (math.abs(disp_w - vid_w) > 1 or math.abs(disp_h - vid_h) > 1)
+    local is_odd_dim = (vid_w % 2 == 1) or (vid_h % 2 == 1)
+
+    local vrot_str = mp.get_property("video-rotate")
+    local vrot_num = tonumber(vrot_str) or 0
 
     if format == "gif" then
         table.insert(cmd, "--aid=no")
@@ -275,103 +837,383 @@ local function export_clip(format)
 
         local vf = {
             string.format("trim=start=%.3f:end=%.3f", start_t, end_t),
-            "fps=" .. tostring(options.gif_fps),
         }
-        local vid_h = mp.get_property_number("height") or 0
-        if options.gif_max_height > 0 and vid_h > options.gif_max_height then
+        if deint then
+            table.insert(vf, "yadif=mode=1")
+        end
+        if use_tonemap then
+            table.insert(vf, HDR_TONEMAP_FILTER .. ",format=yuv420p")
+        end
+        table.insert(vf, "fps=" .. tostring(options.gif_fps))
+
+        if is_anamorphic then
+            table.insert(vf, "scale=trunc(iw*sar/2)*2:trunc(ih/2)*2:flags=lanczos,setsar=1")
+        elseif is_odd_dim then
+            table.insert(vf, "scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        end
+
+        if options.gif_max_height > 0 and disp_h > options.gif_max_height then
             table.insert(vf, "scale=-2:" .. tostring(options.gif_max_height) .. ":flags=lanczos")
         end
+
+        if vrot_num == 90 then
+            table.insert(vf, "transpose=1")
+        elseif vrot_num == 270 then
+            table.insert(vf, "transpose=2")
+        elseif vrot_num == 180 then
+            table.insert(vf, "transpose=1,transpose=1")
+        end
+
         table.insert(cmd, "--vf-add=lavfi=[[in]" .. table.concat(vf, ",") .. "[out]]")
         if tracks.sub then
             table.insert(cmd, "--vf-add=sub")
         end
         table.insert(cmd, "--vf-add=lavfi=[[in]split[a][b];[a]palettegen[p];[b][p]paletteuse=diff_mode=rectangle:dither=bayer:bayer_scale=2[out]]")
-    elseif format == "mp4" then
-        if tracks.aid then
-            table.insert(cmd, "--aid=" .. tostring(tracks.aid))
-            table.insert(cmd, "--oac=aac")
-            table.insert(cmd, "--oacopts=b=" .. tostring(options.mp4_audio_kbps) .. "k")
-        else
-            table.insert(cmd, "--aid=no")
+
+    else
+        if deint then
+            table.insert(cmd, "--deinterlace=yes")
         end
-        table.insert(cmd, "--ovc=libx264")
-        table.insert(cmd, string.format(
-            "--ovcopts=crf=%d,preset=%s",
-            options.mp4_crf, options.mp4_preset
-        ))
-        table.insert(cmd, "--vf-add=format=yuv420p")
-        table.insert(cmd, "--ofopts=movflags=+faststart")
-    else -- webm
-        if tracks.aid then
-            table.insert(cmd, "--aid=" .. tostring(tracks.aid))
-            table.insert(cmd, "--oac=libopus")
-            table.insert(cmd, "--oacopts=b=" .. tostring(options.webm_audio_kbps) .. "k")
-        else
-            table.insert(cmd, "--aid=no")
+        if vrot_str and vrot_str ~= "" and vrot_str ~= "0" and vrot_str ~= "no" then
+            table.insert(cmd, "--video-rotate=" .. vrot_str)
         end
-        table.insert(cmd, "--ovc=libvpx-vp9")
-        table.insert(cmd, string.format(
-            "--ovcopts=crf=%d,b=0,deadline=good,cpu-used=4,row-mt=1,threads=4",
-            options.webm_crf
-        ))
+        if use_tonemap then
+            table.insert(cmd, "--vf-add=lavfi=[[in]" .. HDR_TONEMAP_FILTER .. "[out]]")
+        end
+        if is_odd_dim then
+            table.insert(cmd, "--vf-add=lavfi=[scale=trunc(iw/2)*2:trunc(ih/2)*2]")
+        end
+
+        if format == "mp4" then
+            if tracks.aid then
+                table.insert(cmd, "--aid=" .. tostring(tracks.aid))
+                table.insert(cmd, "--oac=aac")
+                table.insert(cmd, "--oacopts=b=" .. tostring(options.mp4_audio_kbps) .. "k")
+            else
+                table.insert(cmd, "--aid=no")
+            end
+
+            table.insert(cmd, "--ovc=" .. encoder)
+            local hw_q = math.max(1, options.mp4_crf + 2)
+
+            if encoder == "libx264" then
+                table.insert(cmd, string.format("--ovcopts=crf=%d,preset=%s", options.mp4_crf, options.mp4_preset))
+                table.insert(cmd, "--vf-add=format=yuv420p")
+            elseif encoder == "h264_nvenc" then
+                table.insert(cmd, string.format("--ovcopts=rc=vbr,cq=%d,b=0,preset=p5", hw_q))
+                table.insert(cmd, "--vf-add=format=yuv420p")
+            elseif encoder == "h264_amf" then
+                table.insert(cmd, string.format("--ovcopts=rc=cqp,qp_i=%d,qp_p=%d,quality=quality", hw_q, hw_q))
+                table.insert(cmd, "--vf-add=format=nv12")
+            elseif encoder == "h264_qsv" then
+                table.insert(cmd, string.format("--ovcopts=global_quality=%d,preset=medium", hw_q))
+                table.insert(cmd, "--vf-add=format=nv12")
+            elseif encoder == "h264_videotoolbox" then
+                table.insert(cmd, string.format("--ovcopts=b=%dk", options.mp4_hw_bitrate))
+                table.insert(cmd, "--vf-add=format=yuv420p")
+            elseif encoder == "h264_mf" then
+                table.insert(cmd, string.format("--ovcopts=b=%dk", options.mp4_hw_bitrate))
+                table.insert(cmd, "--vf-add=format=nv12")
+            else
+                table.insert(cmd, string.format("--ovcopts=b=%dk", options.mp4_hw_bitrate))
+                table.insert(cmd, "--vf-add=format=yuv420p")
+            end
+
+            table.insert(cmd, "--ofopts=movflags=+faststart")
+
+        else -- webm
+            if tracks.aid then
+                table.insert(cmd, "--aid=" .. tostring(tracks.aid))
+                if encoder == "libvpx" then
+                    table.insert(cmd, "--oac=libvorbis")
+                else
+                    table.insert(cmd, "--oac=libopus")
+                end
+                table.insert(cmd, "--oacopts=b=" .. tostring(options.webm_audio_kbps) .. "k")
+            else
+                table.insert(cmd, "--aid=no")
+            end
+
+            table.insert(cmd, "--ovc=" .. encoder)
+            if encoder == "libvpx-vp9" then
+                table.insert(cmd, string.format(
+                    "--ovcopts=crf=%d,b=0,deadline=good,cpu-used=4,row-mt=1,threads=4",
+                    options.webm_crf
+                ))
+                table.insert(cmd, "--vf-add=format=yuv420p")
+            elseif encoder == "vp9_qsv" then
+                table.insert(cmd, string.format("--ovcopts=global_quality=%d,preset=medium", options.webm_crf))
+                table.insert(cmd, "--vf-add=format=nv12")
+            else
+                table.insert(cmd, "--ovcopts=crf=10,b=0,quality=good,cpu-used=2,threads=4")
+                table.insert(cmd, "--vf-add=format=yuv420p")
+            end
+        end
     end
 
     table.insert(cmd, "--o=" .. out_path)
+    return cmd
+end
+
+local function stop_preview()
+    if state.previewing then
+        mp.set_property("ab-loop-a", "no")
+        mp.set_property("ab-loop-b", "no")
+        state.previewing = false
+    end
+end
+
+local hide_menu
+
+local function cleanup_encode_state()
+    state.encode_handle = nil
+    state.encode_out_path = nil
+    if state.encode_prog_file then
+        os.remove(state.encode_prog_file)
+        state.encode_prog_file = nil
+    end
+    state.encode_format = nil
+    state.encode_tag = nil
+    state.encode_pct = 0
+    state.encode_has_pos = false
+    update_ui_timer()
+end
+
+local function export_clip(format)
+    if state.encode_handle then
+        show_toast("warn", "Already encoding", "Press Shift+W then x to cancel the current job.", nil, 3.5)
+        return
+    end
+
+    local tracks = get_selected_tracks()
+    if not tracks.vid then
+        show_toast("error", "No video track found", "Audio-only files cannot be exported as video/GIF.", nil, 4)
+        return
+    end
+
+    local start_t = state.start_time
+    local end_t = state.end_time
+
+    if start_t and not end_t then
+        local now = mp.get_property_number("time-pos")
+        if now and now > start_t then
+            end_t = now
+            state.end_time = end_t
+        end
+    end
+
+    if not start_t or not end_t then
+        show_toast("warn", "Set start & end times first", "Press 1 at start, then 2 at end (or export directly).", nil, 3.5)
+        return
+    end
+    if end_t <= start_t then
+        show_toast("warn", "Invalid time range", "End time must be after start time.", nil, 3.5)
+        return
+    end
+
+    local path = mp.get_property("path")
+    if not path then return end
+
+    local candidates = get_encoder_candidates(format)
+    if #candidates == 0 then
+        show_toast("error", "No compatible encoder found", "Your mpv build lacks a " .. format:upper() .. " encoder.", nil, 4.5)
+        return
+    end
+
+    local gamma = mp.get_property("video-params/gamma") or ""
+    local is_hdr = options.hdr_tonemap and (gamma == "pq" or gamma == "hlg")
+    local jobs = {}
+    if is_hdr then
+        for _, enc in ipairs(candidates) do
+            table.insert(jobs, { encoder = enc, tonemap = true })
+        end
+    end
+    for _, enc in ipairs(candidates) do
+        table.insert(jobs, { encoder = enc, tonemap = false })
+    end
+
+    hide_menu()
+
+    local clips_dir = get_clips_dir(path)
+    if not ensure_dir(clips_dir) then
+        show_toast("error", "Could not create clips folder", clips_dir, nil, 5)
+        return
+    end
+
+    local raw_name = is_url(path) and mp.get_property("media-title") or mp.get_property("filename/no-ext")
+    local base_name = sanitize_filename(raw_name)
+    local filename = string.format("%s [%s-%s].%s",
+        base_name, fmt_time(start_t, true), fmt_time(end_t, true), format)
+    local out_path = utils.join_path(clips_dir, filename)
+    if is_windows then
+        out_path = out_path:gsub("/", "\\")
+    end
+
+    local reporter_path = ensure_progress_reporter()
+    local prog_file = nil
+    if reporter_path then
+        prog_file = utils.join_path(get_temp_dir(),
+            string.format("mpv_qc_prog_%d_%d.txt", os.time(), math.random(100000, 999999)))
+        if is_windows then prog_file = prog_file:gsub("/", "\\") end
+    end
 
     state.encode_cancelled = false
     state.encode_out_path = out_path
+    state.encode_prog_file = prog_file
+    state.encode_format = format
+    state.encode_start_t = start_t
+    state.encode_end_t = end_t
+    state.encode_started_at = mp.get_time()
+    state.encode_pct = 0
+    state.encode_has_pos = false
 
-    notify(string.format("Encoding %.1fs %s...", end_t - start_t, ext:upper()), 60)
-    msg.info("Running: " .. table.concat(cmd, " "))
-
-    state.encode_handle = mp.command_native_async({
-        name = "subprocess",
-        args = cmd,
-        playback_only = false,
-        capture_stdout = true,
-        capture_stderr = true,
-    }, function(success, res)
-        state.encode_handle = nil
-        local finished_path = state.encode_out_path
-        state.encode_out_path = nil
-
-        if state.encode_cancelled then
-            state.encode_cancelled = false
-            if finished_path then os.remove(finished_path) end
-            notify("Encode cancelled.", 3)
-            draw()
+    local function try_next(idx)
+        local job = jobs[idx]
+        if not job then
+            cleanup_encode_state()
+            os.remove(out_path)
+            show_toast("error", "Encode failed", "Press ` to open the mpv console for error details.", nil, 5)
+            render()
             return
         end
 
-        if success and res and res.status == 0 then
-            local size_str = fmt_size(finished_path)
-            copy_file_to_clipboard(finished_path, function(copied)
-                local sep = is_windows and "\\" or "/"
-                if copied then
-                    notify("Saved & copied to clipboard!" .. size_str .. "\n" .. options.clips_folder .. sep .. filename, 5)
-                else
-                    notify("Saved" .. size_str .. " (clipboard copy failed):\n" .. options.clips_folder .. sep .. filename, 5)
+        os.remove(out_path)
+        if prog_file then os.remove(prog_file) end
+        state.encode_pct = 0
+        state.encode_has_pos = false
+
+        local tag = job.tonemap and (job.encoder .. " • HDR→SDR") or job.encoder
+        state.encode_tag = tag
+        local cmd = build_encode_cmd(path, out_path, start_t, end_t, format, job.encoder, tracks, job.tonemap, reporter_path, prog_file)
+        msg.info("Running: " .. table.concat(cmd, " "))
+
+        state.encode_handle = mp.command_native_async({
+            name = "subprocess",
+            args = cmd,
+            playback_only = false,
+            capture_stdout = true,
+            capture_stderr = true,
+        }, function(success, res)
+            if state.encode_cancelled then
+                state.encode_cancelled = false
+                cleanup_encode_state()
+                os.remove(out_path)
+                show_toast("warn", "Encode cancelled", "Partial clip removed.", nil, 3)
+                return
+            end
+
+            if success and res and res.status == 0 then
+                local elapsed = math.max(0.1, mp.get_time() - state.encode_started_at)
+                cleanup_encode_state()
+
+                if state.encoder_mode == "auto" then
+                    if format == "mp4" then state.resolved_mp4 = job.encoder end
+                    if format == "webm" then state.resolved_webm = job.encoder end
                 end
-            end)
-        else
-            msg.error("Encode failed:", res and res.stderr or "")
-            notify("Encode failed! Check mpv console (`) for details.", 5)
-        end
-        draw()
-    end)
+
+                local size_str = fmt_size(out_path)
+                local sep = is_windows and "\\" or "/"
+                local sub_info = string.format("%s  •  %s  •  %.1fs", size_str ~= "" and size_str or "done", tag, elapsed)
+                local rel_path = options.clips_folder .. sep .. filename
+
+                copy_file_to_clipboard(out_path, function(copied)
+                    if copied then
+                        show_toast("success", "Saved & copied to clipboard!", sub_info, rel_path, 5)
+                    else
+                        show_toast("warn", "Saved (clipboard copy failed)", sub_info, rel_path, 5)
+                    end
+                end)
+            else
+                msg.warn("Attempt (" .. tag .. ") failed, trying fallback...", res and res.stderr or "")
+                try_next(idx + 1)
+            end
+        end)
+
+        update_ui_timer()
+        render()
+    end
+
+    try_next(1)
 end
 
 local function open_clips_folder()
     local path = mp.get_property("path")
-    if not path then return end
+    if not path then
+        show_toast("warn", "No file loaded", nil, nil, 3)
+        return
+    end
     local clips_dir = get_clips_dir(path)
-    ensure_dir(clips_dir)
+    if not ensure_dir(clips_dir) then
+        show_toast("error", "Could not create clips folder", clips_dir, nil, 5)
+        return
+    end
+
+    show_toast("info", "Opening clips folder", clips_dir, nil, 3)
+
     if is_windows then
-        mp.commandv("run", "explorer.exe", clips_dir)
+        local ps_path = clips_dir:gsub("/", "\\"):gsub("'", "''")
+        local ps_cmd =
+            "$psi = New-Object System.Diagnostics.ProcessStartInfo; " ..
+            "$psi.FileName = '" .. ps_path .. "'; " ..
+            "$psi.UseShellExecute = $true; " ..
+            "$psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal; " ..
+            "[void][System.Diagnostics.Process]::Start($psi)"
+        mp.command_native_async({
+            name = "subprocess",
+            args = {
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle", "Hidden",
+                "-STA",
+                "-Command",
+                ps_cmd,
+            },
+            playback_only = false,
+            capture_stderr = true,
+        }, function(success, res)
+            if not (success and res and res.status == 0) then
+                msg.error("Failed to open folder:", res and res.stderr or "")
+                show_toast("error", "Could not open clips folder", "Press ` to check the mpv console.", nil, 4)
+            end
+        end)
+    elseif is_macos then
+        mp.command_native_async({
+            name = "subprocess",
+            args = { "open", clips_dir },
+            playback_only = false,
+            capture_stderr = true,
+        }, function(success, res)
+            if not (success and res and res.status == 0) then
+                msg.error("Failed to open folder:", res and res.stderr or "")
+                show_toast("error", "Could not open clips folder", "Press ` to check the mpv console.", nil, 4)
+            end
+        end)
     else
-        mp.commandv("run", "xdg-open", clips_dir)
+        mp.command_native_async({
+            name = "subprocess",
+            args = {
+                "sh", "-c",
+                'if command -v xdg-open >/dev/null 2>&1; then xdg-open "$1"; ' ..
+                'elif command -v kioclient >/dev/null 2>&1; then kioclient openUrl "$1"; ' ..
+                'elif command -v gio >/dev/null 2>&1; then gio open "$1"; ' ..
+                'else exit 1; fi',
+                "_", clips_dir,
+            },
+            playback_only = false,
+            capture_stderr = true,
+        }, function(success, res)
+            if not (success and res and res.status == 0) then
+                msg.error("Failed to open folder:", res and res.stderr or "")
+                show_toast("error", "Could not open clips folder", "Press ` to check the mpv console.", nil, 4)
+            end
+        end)
     end
 end
+
+-- =========================================================================
+-- Keybindings & Lifecycle
+-- =========================================================================
 
 local menu_keys = {
     ["1"] = function()
@@ -379,17 +1221,23 @@ local menu_keys = {
         if state.end_time and state.start_time and state.end_time <= state.start_time then
             state.end_time = nil
         end
-        draw()
+        render()
     end,
     ["2"] = function()
         state.end_time = mp.get_property_number("time-pos")
-        draw()
+        render()
     end,
     ["!"] = function()
-        if state.start_time then mp.set_property_number("time-pos", state.start_time) end
+        if state.start_time then
+            mp.set_property_number("time-pos", state.start_time)
+            render()
+        end
     end,
     ["@"] = function()
-        if state.end_time then mp.set_property_number("time-pos", state.end_time) end
+        if state.end_time then
+            mp.set_property_number("time-pos", state.end_time)
+            render()
+        end
     end,
     ["p"] = function()
         if state.previewing then
@@ -401,9 +1249,21 @@ local menu_keys = {
             mp.set_property_bool("pause", false)
             state.previewing = true
         else
-            notify("Set valid start (1) and end (2) times to preview.")
+            show_toast("warn", "Cannot preview", "Set both start (1) and end (2) times first.", nil, 3)
         end
-        draw()
+        render()
+    end,
+    ["e"] = function()
+        local modes = get_encoder_cycle()
+        local idx = 1
+        for i, m in ipairs(modes) do
+            if m == state.encoder_mode then
+                idx = i
+                break
+            end
+        end
+        state.encoder_mode = modes[(idx % #modes) + 1]
+        render()
     end,
     ["g"] = function() export_clip("gif") end,
     ["w"] = function() export_clip("webm") end,
@@ -425,8 +1285,8 @@ hide_menu = function()
     for key in pairs(menu_keys) do
         mp.remove_key_binding("qc_" .. key)
     end
-    local w, h = mp.get_osd_size()
-    mp.set_osd_ass(w, h, "")
+    update_ui_timer()
+    render()
 end
 
 local function toggle_menu()
@@ -437,17 +1297,25 @@ local function toggle_menu()
         for key, fn in pairs(menu_keys) do
             mp.add_forced_key_binding(key, "qc_" .. key, fn)
         end
-        draw()
+        update_ui_timer()
+        render()
     end
 end
 
 mp.add_key_binding(options.keybind, "quick-clip-toggle", toggle_menu)
-mp.observe_property("sub-visibility", "bool", draw)
-mp.observe_property("osd-width", "number", draw)
-mp.observe_property("osd-height", "number", draw)
+mp.observe_property("sub-visibility", "bool", render)
+mp.observe_property("osd-width", "number", render)
+mp.observe_property("osd-height", "number", render)
+
 mp.register_event("file-loaded", function()
     state.start_time = nil
     state.end_time = nil
     stop_preview()
-    if state.visible then draw() end
+    if state.visible then render() end
+end)
+
+mp.register_event("shutdown", function()
+    if state.encode_prog_file then
+        os.remove(state.encode_prog_file)
+    end
 end)
