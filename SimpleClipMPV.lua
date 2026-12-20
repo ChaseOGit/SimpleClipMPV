@@ -71,6 +71,8 @@ local state = {
     encode_started_at = 0,
     encode_pct = 0,
     encode_has_pos = false,
+    -- Overwrite prompt
+    prompt = nil,
     -- Toast notification
     toast = nil,
     toast_timer = nil,
@@ -153,7 +155,6 @@ local function get_encoder_candidates(format)
 
     local mode = state.encoder_mode
     if format == "mp4" then
-        -- True mathematical lossless H.264 requires libx264 (or nvenc lossless fallback)
         if state.mp4_quality == "lossless" then
             if mode == "nvenc" then
                 return filter_available({ "h264_nvenc", "libx264" })
@@ -286,6 +287,20 @@ local function sanitize_filename(name)
     if name == "" then name = "clip" end
     if #name > 80 then name = name:sub(1, 80):match("^(.-)%s*$") end
     return name
+end
+
+local function find_unique_filename(clips_dir, base_name, start_t, end_t, format)
+    local stem = string.format("%s [%s-%s]", base_name, fmt_time(start_t, true), fmt_time(end_t, true))
+    local n = 2
+    while true do
+        local candidate = string.format("%s (%d).%s", stem, n, format)
+        local candidate_path = utils.join_path(clips_dir, candidate)
+        if is_windows then candidate_path = candidate_path:gsub("/", "\\") end
+        if not utils.file_info(candidate_path) then
+            return candidate, candidate_path, n
+        end
+        n = n + 1
+    end
 end
 
 local function ensure_dir(dir)
@@ -573,6 +588,48 @@ local function draw_toast_card(ass, x, y, w, s)
     return h
 end
 
+local function draw_prompt_card(ass, x, y, w, s)
+    local p = state.prompt
+    if not p then return 0 end
+
+    local ix = x + 16 * s
+    local iw = w - 32 * s
+    local h = 158 * s
+
+    draw_round_box(ass, x, y, x + w, y + h, 10 * s, THEME.bg, THEME.bg_a, THEME.border, 1)
+
+    local cy = y + 14 * s
+    draw_text(ass, ix, cy, 17 * s, THEME.amber, "!", 7, true)
+    draw_text(ass, ix + 16 * s, cy, 17 * s, THEME.text, "Clip already exists", 7, true)
+
+    cy = cy + 24 * s
+    local existing_label = truncate_text(p.filename, 42)
+    if p.existing_size ~= "" then
+        existing_label = existing_label .. " (" .. p.existing_size .. ")"
+    end
+    draw_text(ass, ix, cy, 13 * s, THEME.secondary, ass_escape(existing_label), 7, false)
+
+    cy = cy + 22 * s
+    draw_round_box(ass, ix, cy, ix + iw, cy + 1, 0, THEME.border, "66", nil, 0)
+    cy = cy + 12 * s
+
+    local kwr = draw_keycap(ass, ix, cy, "r", s)
+    draw_text(ass, ix + kwr + 10 * s, cy + 2 * s, 14.5 * s, THEME.text, "Save as new", 7, true)
+    draw_text(ass, ix + iw, cy + 3 * s, 13 * s, THEME.accent,
+        ass_escape(string.format("… (%d).%s", p.alt_num, p.format)), 9, true)
+
+    cy = cy + 28 * s
+    local kwy = draw_keycap(ass, ix, cy, "y", s)
+    draw_text(ass, ix + kwy + 10 * s, cy + 2 * s, 14.5 * s, THEME.amber, "Overwrite existing", 7, true)
+
+    cy = cy + 28 * s
+    local kwn = draw_keycap(ass, ix, cy, "n", s)
+    draw_text(ass, ix + kwn + 10 * s, cy + 2 * s, 14.5 * s, THEME.secondary, "Cancel", 7, false)
+    draw_text(ass, ix + iw, cy + 3 * s, 12.5 * s, THEME.secondary, "ESC cancel", 9, false)
+
+    return h
+end
+
 local function draw_floating_progress(ass, x, y, w, s)
     local pad = 14 * s
     local h = 92 * s
@@ -618,7 +675,6 @@ local function draw_main_menu(ass, x, y, w, s)
     local is_encoding = (state.encode_handle ~= nil)
     local card_h = (is_encoding and 410 or 364) * s
 
-    -- Clean smoked-glass card (no left accent bar)
     draw_round_box(ass, x, y, x + w, y + card_h, 10 * s, THEME.bg, THEME.bg_a, THEME.border, 1)
 
     local cy = y + 14 * s
@@ -691,7 +747,7 @@ local function draw_main_menu(ass, x, y, w, s)
 
     cy = cy + 26 * s
 
-    -- Preview, Encoder & MP4 Quality rows (all crisp, never greyed out)
+    -- Preview, Encoder & MP4 Quality rows
     local kwp = draw_keycap(ass, ix, cy, "p", s)
     draw_text(ass, ix + kwp + 10 * s, cy + 2 * s, 14.5 * s,
         state.previewing and THEME.green or THEME.text,
@@ -753,7 +809,7 @@ local function draw_main_menu(ass, x, y, w, s)
 end
 
 render = function()
-    local has_content = state.visible or (state.encode_handle ~= nil) or (state.toast ~= nil)
+    local has_content = state.visible or (state.prompt ~= nil) or (state.encode_handle ~= nil) or (state.toast ~= nil)
     if not has_content then
         overlay:remove()
         return
@@ -773,7 +829,10 @@ render = function()
     local ass = assdraw.ass_new()
     local next_y = margin
 
-    if state.visible then
+    if state.prompt then
+        local prh = draw_prompt_card(ass, margin, next_y, card_w, s)
+        next_y = next_y + prh + 10 * s
+    elseif state.visible then
         local mh = draw_main_menu(ass, margin, next_y, card_w, s)
         next_y = next_y + mh + 10 * s
     elseif state.encode_handle then
@@ -787,6 +846,51 @@ render = function()
 
     overlay.data = ass.text
     overlay:update()
+end
+
+-- =========================================================================
+-- Overwrite Prompt Lifecycle
+-- =========================================================================
+
+local PROMPT_KEYS = { "r", "y", "n", "ESC" }
+
+local function close_overwrite_prompt()
+    if not state.prompt then return end
+    state.prompt = nil
+    for _, key in ipairs(PROMPT_KEYS) do
+        mp.remove_key_binding("qc_prompt_" .. key)
+    end
+    render()
+end
+
+local function show_overwrite_prompt(filename, out_path, alt_filename, alt_out_path, alt_num, format, on_choose)
+    close_overwrite_prompt()
+    state.prompt = {
+        filename = filename,
+        out_path = out_path,
+        existing_size = fmt_size(out_path),
+        alt_filename = alt_filename,
+        alt_out_path = alt_out_path,
+        alt_num = alt_num,
+        format = format,
+    }
+
+    mp.add_forced_key_binding("r", "qc_prompt_r", function()
+        close_overwrite_prompt()
+        on_choose(alt_filename, alt_out_path)
+    end)
+    mp.add_forced_key_binding("y", "qc_prompt_y", function()
+        close_overwrite_prompt()
+        on_choose(filename, out_path)
+    end)
+    local function cancel_prompt()
+        close_overwrite_prompt()
+        show_toast("info", "Export cancelled", "Existing clip was kept.", nil, 2.5)
+    end
+    mp.add_forced_key_binding("n", "qc_prompt_n", cancel_prompt)
+    mp.add_forced_key_binding("ESC", "qc_prompt_ESC", cancel_prompt)
+
+    render()
 end
 
 -- =========================================================================
@@ -1074,99 +1178,109 @@ local function export_clip(format)
         out_path = out_path:gsub("/", "\\")
     end
 
-    local reporter_path = ensure_progress_reporter()
-    local prog_file = nil
-    if reporter_path then
-        prog_file = utils.join_path(get_temp_dir(),
-            string.format("mpv_qc_prog_%d_%d.txt", os.time(), math.random(100000, 999999)))
-        if is_windows then prog_file = prog_file:gsub("/", "\\") end
-    end
-
-    state.encode_cancelled = false
-    state.encode_out_path = out_path
-    state.encode_prog_file = prog_file
-    state.encode_format = format
-    state.encode_start_t = start_t
-    state.encode_end_t = end_t
-    state.encode_started_at = mp.get_time()
-    state.encode_pct = 0
-    state.encode_has_pos = false
-
-    local function try_next(idx)
-        local job = jobs[idx]
-        if not job then
-            cleanup_encode_state()
-            os.remove(out_path)
-            show_toast("error", "Encode failed", "Press ` to open the mpv console for error details.", nil, 5)
-            render()
-            return
+    local function start_encode(final_filename, final_out_path)
+        local reporter_path = ensure_progress_reporter()
+        local prog_file = nil
+        if reporter_path then
+            prog_file = utils.join_path(get_temp_dir(),
+                string.format("mpv_qc_prog_%d_%d.txt", os.time(), math.random(100000, 999999)))
+            if is_windows then prog_file = prog_file:gsub("/", "\\") end
         end
 
-        os.remove(out_path)
-        if prog_file then os.remove(prog_file) end
+        state.encode_cancelled = false
+        state.encode_out_path = final_out_path
+        state.encode_prog_file = prog_file
+        state.encode_format = format
+        state.encode_start_t = start_t
+        state.encode_end_t = end_t
+        state.encode_started_at = mp.get_time()
         state.encode_pct = 0
         state.encode_has_pos = false
 
-        local tag_parts = { job.encoder }
-        if format == "mp4" then table.insert(tag_parts, mp4_quality_key) end
-        if job.tonemap then table.insert(tag_parts, "HDR→SDR") end
-        local tag = table.concat(tag_parts, " • ")
-
-        state.encode_tag = tag
-        local cmd = build_encode_cmd(path, out_path, start_t, end_t, format, job.encoder, tracks, job.tonemap, reporter_path, prog_file, mp4_quality_key)
-        msg.info("Running: " .. table.concat(cmd, " "))
-
-        state.encode_handle = mp.command_native_async({
-            name = "subprocess",
-            args = cmd,
-            playback_only = false,
-            capture_stdout = true,
-            capture_stderr = true,
-        }, function(success, res)
-            if state.encode_cancelled then
-                state.encode_cancelled = false
+        local function try_next(idx)
+            local job = jobs[idx]
+            if not job then
                 cleanup_encode_state()
-                os.remove(out_path)
-                show_toast("warn", "Encode cancelled", "Partial clip removed.", nil, 3)
+                os.remove(final_out_path)
+                show_toast("error", "Encode failed", "Press ` to open the mpv console for error details.", nil, 5)
+                render()
                 return
             end
 
-            if success and res and res.status == 0 then
-                local elapsed = math.max(0.1, mp.get_time() - state.encode_started_at)
-                cleanup_encode_state()
+            os.remove(final_out_path)
+            if prog_file then os.remove(prog_file) end
+            state.encode_pct = 0
+            state.encode_has_pos = false
 
-                if state.encoder_mode == "auto" then
-                    if format == "mp4" and mp4_quality_key ~= "lossless" then
-                        state.resolved_mp4 = job.encoder
-                    end
-                    if format == "webm" then
-                        state.resolved_webm = job.encoder
-                    end
+            local tag_parts = { job.encoder }
+            if format == "mp4" then table.insert(tag_parts, mp4_quality_key) end
+            if job.tonemap then table.insert(tag_parts, "HDR→SDR") end
+            local tag = table.concat(tag_parts, " • ")
+
+            state.encode_tag = tag
+            local cmd = build_encode_cmd(path, final_out_path, start_t, end_t, format, job.encoder, tracks, job.tonemap, reporter_path, prog_file, mp4_quality_key)
+            msg.info("Running: " .. table.concat(cmd, " "))
+
+            state.encode_handle = mp.command_native_async({
+                name = "subprocess",
+                args = cmd,
+                playback_only = false,
+                capture_stdout = true,
+                capture_stderr = true,
+            }, function(success, res)
+                if state.encode_cancelled then
+                    state.encode_cancelled = false
+                    cleanup_encode_state()
+                    os.remove(final_out_path)
+                    show_toast("warn", "Encode cancelled", "Partial clip removed.", nil, 3)
+                    return
                 end
 
-                local size_str = fmt_size(out_path)
-                local sep = is_windows and "\\" or "/"
-                local sub_info = string.format("%s  •  %s  •  %.1fs", size_str ~= "" and size_str or "done", tag, elapsed)
-                local rel_path = options.clips_folder .. sep .. filename
+                if success and res and res.status == 0 then
+                    local elapsed = math.max(0.1, mp.get_time() - state.encode_started_at)
+                    cleanup_encode_state()
 
-                copy_file_to_clipboard(out_path, function(copied)
-                    if copied then
-                        show_toast("success", "Saved & copied to clipboard!", sub_info, rel_path, 5)
-                    else
-                        show_toast("warn", "Saved (clipboard copy failed)", sub_info, rel_path, 5)
+                    if state.encoder_mode == "auto" then
+                        if format == "mp4" and mp4_quality_key ~= "lossless" then
+                            state.resolved_mp4 = job.encoder
+                        end
+                        if format == "webm" then
+                            state.resolved_webm = job.encoder
+                        end
                     end
-                end)
-            else
-                msg.warn("Attempt (" .. tag .. ") failed, trying fallback...", res and res.stderr or "")
-                try_next(idx + 1)
-            end
-        end)
 
-        update_ui_timer()
-        render()
+                    local size_str = fmt_size(final_out_path)
+                    local sep = is_windows and "\\" or "/"
+                    local sub_info = string.format("%s  •  %s  •  %.1fs", size_str ~= "" and size_str or "done", tag, elapsed)
+                    local rel_path = options.clips_folder .. sep .. final_filename
+
+                    copy_file_to_clipboard(final_out_path, function(copied)
+                        if copied then
+                            show_toast("success", "Saved & copied to clipboard!", sub_info, rel_path, 5)
+                        else
+                            show_toast("warn", "Saved (clipboard copy failed)", sub_info, rel_path, 5)
+                        end
+                    end)
+                else
+                    msg.warn("Attempt (" .. tag .. ") failed, trying fallback...", res and res.stderr or "")
+                    try_next(idx + 1)
+                end
+            end)
+
+            update_ui_timer()
+            render()
+        end
+
+        try_next(1)
     end
 
-    try_next(1)
+    -- Prompt if a clip with the same filename already exists
+    if utils.file_info(out_path) then
+        local alt_filename, alt_out_path, alt_num = find_unique_filename(clips_dir, base_name, start_t, end_t, format)
+        show_overwrite_prompt(filename, out_path, alt_filename, alt_out_path, alt_num, format, start_encode)
+    else
+        start_encode(filename, out_path)
+    end
 end
 
 local function open_clips_folder()
@@ -1334,6 +1448,9 @@ hide_menu = function()
 end
 
 local function toggle_menu()
+    if state.prompt then
+        close_overwrite_prompt()
+    end
     if state.visible then
         hide_menu()
     else
@@ -1352,6 +1469,7 @@ mp.observe_property("osd-width", "number", render)
 mp.observe_property("osd-height", "number", render)
 
 mp.register_event("file-loaded", function()
+    close_overwrite_prompt()
     state.start_time = nil
     state.end_time = nil
     stop_preview()
